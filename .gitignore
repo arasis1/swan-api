@@ -1,0 +1,25 @@
+# Build artifacts & local SDK links
+**/target/
+**/.horizon/
+.horizon-sdk/
+dist/
+mods/*/dist/
+mods/*/Cargo.lock
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Local secrets & environment
+.env
+.env.*
+*.log
+accounts.json
+launcher_accounts.json
+servers.dat*
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

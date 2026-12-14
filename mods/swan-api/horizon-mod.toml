@@ -1,0 +1,273 @@
+id = "swan_api"
+name = "Swan API"
+version = "0.1.11"
+api = "0.2"
+side = "both"
+capabilities = ["registries"]
+description = "Shared placement, potions, respawn, growth, health and Forge Energy capabilities for Horizon."
+
+[native]
+game = "26.3"
+horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+
+[[native.mixin]]
+id = "command-result"
+target = "horizon_client::game::commands::execute::Game<'_>::run_leaf"
+kind = "WRAP_OPERATION"
+selector = "self.execute_command"
+ordinal = 0
+require = 1
+helper = "src/command_native.rs"
+bindings = [
+  { name = "game", ty = "&mut Game<'_>", value = "$receiver" },
+  { name = "id", ty = "&str", value = "$arg0" },
+  { name = "context", ty = "&Context", value = "$arg1" },
+  { name = "original", ty = "impl FnOnce(&mut Game<'_>, &str, &Context) -> R<i32>", value = "$operation" },
+]
+
+[[native.mixin]]
+id = "bounded-integer-parser"
+target = "horizon_client::game::native_server::argument_kinds::parser"
+kind = "HEAD"
+cancellable = true
+helper = "src/command_integer.rs"
+bindings = [{ name = "kind", ty = "&str", value = "kind" }]
+
+[[native.mixin]]
+id = "bounded-integer-argument"
+target = "horizon_client::game::native_server::argument_kinds::argument_type"
+kind = "HEAD"
+cancellable = true
+helper = "src/command_argument.rs"
+bindings = [{ name = "node", ty = "&Value", value = "node" }]
+
+[[native.mixin]]
+id = "crafting-candidates"
+target = "horizon_client::game::native_recipes::Game<'_>::level_recipe_for"
+kind = "HEAD"
+cancellable = true
+helper = "src/crafting_native.rs"
+bindings = [
+  { name = "game", ty = "&Game<'_>", value = "self" },
+  { name = "level", ty = "LevelRef", value = "level" },
+  { name = "recipe_type", ty = "&mod_api::Identifier", value = "recipe_type" },
+  { name = "inputs", ty = "&RecipeInput", value = "inputs" },
+]
+
+[[native.module]]
+id = "placement-journal"
+file = "crates/horizon-client/src/game/runtime/transactions.rs"
+name = "pack_placement"
+source = "src/placement_native.rs"
+
+[[native.module]]
+id = "assisted-placement"
+file = "crates/horizon-client/src/game/runtime/transactions.rs"
+name = "pack_assisted"
+source = "src/assisted_native.rs"
+
+[[native.module]]
+id = "respawn-column"
+file = "crates/horizon-client/src/game/world/respawn_position.rs"
+name = "pack_respawn_column"
+source = "src/respawn_column.rs"
+
+[[native.module]]
+id = "respawn-world"
+file = "crates/horizon-client/src/game/world/respawn_position.rs"
+name = "pack_respawn_world"
+source = "src/respawn_world.rs"
+
+[[native.module]]
+id = "respawn-resolve"
+file = "crates/horizon-client/src/game/world/respawn_position.rs"
+name = "pack_respawn"
+source = "src/respawn_resolve.rs"
+
+[[native.mixin]]
+id = "resolve-guest-respawn"
+target = "horizon_client::game::lan_actions::respawn::Game::guest_respawn"
+kind = "OVERWRITE"
+fingerprint = "96c36ef7ef8df77c9fae6b1d43ae6c849cd8a56e636a0521f5ced60751fd3594"
+helper = "src/guest_respawn_overwrite.rs"
+bindings = [
+  { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
+  { name = "conn", ty = "u32", value = "conn" },
+]
+
+[[native.mixin]]
+id = "placement-client-click"
+target = "horizon_client::game::remote::mining::Game<'_>::remote_use_block_body"
+kind = "WRAP_OPERATION"
+selector = "self.remote_use_item_on"
+require = 1
+ordinal = 0
+helper = "src/placement_click.rs"
+bindings = [
+  { name = "game", ty = "&mut Game<'_>", value = "$receiver" },
+  { name = "hand", ty = "Hand", value = "$arg0" },
+  { name = "original", ty = "impl FnOnce(&mut Game<'_>, Hand) -> bool", value = "$operation" },
+]
+
+[[native.mixin]]
+id = "placement-client-retry"
+target = "horizon_client::game::remote::Game<'_>::remote_can_place"
+kind = "HEAD"
+cancellable = true
+helper = "src/placement_client.rs"
+bindings = [
+  { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
+  { name = "hit", ty = "&super::Hit", value = "hit" },
+  { name = "stack", ty = "&ItemStack", value = "stack" },
+]
+
+[[native.mixin]]
+id = "atomic-use-hand"
+target = "horizon_client::game::use_hand::Game<'_>::use_hand"
+kind = "OVERWRITE"
+fingerprint = "bb1bce36401ab3bd4b21506db2f81ccc30d3667ebab1a7ce4fe96a4571819ba1"
+helper = "src/use_hand_overwrite.rs"
+bindings = [
+  { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
+  { name = "block_hit", ty = "Option<&Hit>", value = "block_hit" },
+]
+
+[[native.mixin]]
+id = "pack-potion-drink"
+target = "horizon_client::game::potions::Game<'_>::finish_drinking"
+kind = "OVERWRITE"
+fingerprint = "0ce049ece49d912c2a743ed1f5d5d37dec665c7afa94ee7858c164c056b3a93b"
+helper = "src/potion_drink.rs"
+bindings = [
+  { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
+  { name = "slot", ty = "usize", value = "slot" },
+  { name = "stack", ty = "&ItemStack", value = "stack" },
+]
+
+[[native.module]]
+id = "potion-wire"
+file = "crates/horizon-client/src/game/network/lan/sync.rs"
+name = "pack_potion_wire"
+source = "src/potion_wire.rs"
+
+[[native.mixin]]
+id = "potion-wire-cache"
+target = "horizon_client::game::lan::sync::cached_sync_data"
+kind = "OVERWRITE"
+fingerprint = "223e38256aa427332699ce55f070e7ed6eda578f4f8a7fcb6fbce22c153d8ae8"
+helper = "src/potion_wire_cache.rs"
+bindings = [
+  { name = "sync", ty = "&mut SyncCache", value = "sync" },
+  { name = "root", ty = "&std::path::Path", value = "root" },
+  { name = "overlay", ty = "&horizon_world::loot::PackOverlay", value = "overlay" },
+  { name = "item_data", ty = "&ItemData", value = "item_data" },
+]
+
+[[native.mixin]]
+id = "potion-wire-preload"
+target = "horizon_client::game::lan::sync::preload_sync_data"
+kind = "OVERWRITE"
+fingerprint = "556da2a47c75392b23cb0997a55d892b55c4dfddf0d019472fe55077988204e6"
+helper = "src/potion_wire_preload.rs"
+bindings = [
+  { name = "item_data", ty = "&Arc<ItemData>", value = "item_data" },
+]
+
+[[native.mixin]]
+id = "potion-wire-reload"
+target = "horizon_client::game::lan::sync::prepare_wire_reload"
+kind = "OVERWRITE"
+fingerprint = "c2ddabe688316ab981ad37119bb6638dd5ab6522220a478b78ea5b2f9012fed5"
+helper = "src/potion_wire_reload.rs"
+bindings = [
+  { name = "root", ty = "&std::path::Path", value = "root" },
+  { name = "item_data", ty = "&ItemData", value = "item_data" },
+  { name = "overlay", ty = "&horizon_world::loot::PackOverlay", value = "overlay" },
+  { name = "kept", ty = "&SyncData", value = "kept" },
+  { name = "sources", ty = "&ResolvedSources", value = "sources" },
+]
+
+[[native.mixin]]
+id = "potion-wire-client"
+target = "horizon_client::game::villager_client::builtin_registries"
+kind = "OVERWRITE"
+fingerprint = "405d412f4dcf36fe87faff59013f017c35ae0639c29ffbcab6b7b07c56726117"
+helper = "src/potion_wire_client.rs"
+bindings = [
+  { name = "root", ty = "&std::path::Path", value = "root" },
+]
+
+[[native.mixin]]
+id="after-health-dispatch"
+target="horizon_client::game::native_hooks::base::Game<'_>::native_health_hud"
+kind="RETURN"
+helper="src/health_native.rs"
+bindings=[
+ { name="returned", ty="()", value="$value" },
+ { name="game", ty="&mut Game<'_>", value="&mut *self" },
+ { name="inputs", ty="&mod_api::client::hud_layout::HealthInputs", value="inputs" },
+ { name="wi", ty="i32", value="wi" },
+ { name="hi", ty="i32", value="hi" },
+ { name="draws", ty="&mut Option<Vec<GuiDraw>>", value="draws" },
+]
+
+[[native.mixin]]
+id = "after-random-tick-hooks"
+target = "horizon_client::game::level_access::<GameLevel<'_> as LevelAccess>::before_random_tick"
+kind = "RETURN"
+helper = "src/growth_native.rs"
+bindings = [
+    { name = "returned", ty = "()", value = "$value" },
+    { name = "level", ty = "&mut GameLevel<'_>", value = "&mut *self" },
+    { name = "ticks", ty = "&mut Ticks", value = "&mut *ticks" },
+    { name = "pos", ty = "BlockPos", value = "pos" },
+    { name = "state", ty = "&mut BlockStateId", value = "&mut *state" },
+    { name = "handled", ty = "&mut bool", value = "&mut *handled" },
+]
+
+[[native.module]]
+id = "join-sync"
+file = "crates/horizon-client/src/game/network/lan/mod.rs"
+name = "pack_join"
+source = "src/join.rs"
+
+[[native.mixin]]
+id = "join-caller"
+target = "horizon_client::game::lan::Game<'_>::lan_guest_joined"
+kind = "OVERWRITE"
+fingerprint = "cb056a8dd3c2b864d1b98f105807509a70b05ff3f47fa28a99a36d7fa2619d01"
+helper = "src/join_caller.rs"
+bindings = [
+    { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
+    { name = "conn", ty = "u32", value = "conn" },
+    { name = "entities", ty = "&[EntityState]", value = "entities" },
+    { name = "spawn", ty = "[f64; 3]", value = "spawn" }
+]
+
+[[native.mixin]]
+id = "join-prepare"
+target = "horizon_client::game::native_recipe_sync::Game<'_>::prepare_recipe_join"
+kind = "BEFORE_CALL"
+selector = "self.ask_recipe_for_conn"
+ordinal = 0
+require = 1
+cancellable = true
+helper = "src/join_prepare.rs"
+bindings = [
+    { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
+    { name = "conn", ty = "u32", value = "conn" }
+]
+
+[[native.mixin]]
+id = "join-send"
+target = "horizon_client::game::payload_transport::Game<'_>::player_send_payload"
+kind = "OVERWRITE"
+fingerprint = "9a5bebaa5361061ab586bd5530b6ab3e3435de55fda4f3e32c14a665e7fd1b2e"
+helper = "src/join_send.rs"
+bindings = [
+    { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
+    { name = "player", ty = "PlayerRef", value = "player" },
+    { name = "id", ty = "&PayloadId", value = "id" },
+    { name = "bytes", ty = "PayloadBytes", value = "bytes" }
+]

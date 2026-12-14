@@ -1,0 +1,104 @@
+id = "kubejs"
+name = "KubeJS"
+version = "0.1.32"
+api = "0.2"
+side = "both"
+capabilities = ["registries"]
+description = "Native stages, reload data packs, literal startup fluid registrations and static recipe scripts. Partial port without a JavaScript runtime."
+
+[dependencies]
+jei = { version = "^0.1.0", optional = true }
+
+[native]
+game = "26.3"
+horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+
+[[native.mixin]]
+id = "persistent-data-codec"
+target = "horizon_client::game::native_configs::Game::native_configs_server_start"
+kind = "HEAD"
+helper = "src/persistent_data/codec.rs"
+bindings = [
+  { name = "world", ty = "&std::path::Path", value = "world" },
+]
+
+[[native.module]]
+id = "remote-stage-visibility"
+file = "crates/horizon-client/src/game/network/remote/mod.rs"
+name = "kubejs_remote"
+source = "src/remote_visibility.rs"
+
+[[native.mixin]]
+id = "item-name-languages"
+target = "horizon_client::game::mods::content_overlay"
+kind = "RETURN"
+helper = "src/item_name_languages.rs"
+bindings = [
+  { name = "overlay", ty = "horizon_client::Result<ContentOverlay>", value = "$value" },
+]
+
+[[native.mixin]]
+id = "startup-fluid-registry"
+target = "horizon_client::game::mods::read_contents"
+kind = "RETURN"
+helper = "src/fluid_content.rs"
+bindings = [
+  { name = "requests", ty = "&[(&std::path::Path, &horizon_mod_package::Manifest, Vec<String>)]", value = "requests" },
+  { name = "results", ty = "Vec<Result<horizon_mod_package::Content, String>>", value = "$value" },
+]
+
+[[native.mixin]]
+id = "server-loose-data"
+target = "horizon_client::game::server_reload::PackStack::reload_context"
+kind = "WRAP_OPERATION"
+selector = "reload_files"
+require = 1
+ordinal = 0
+helper = "src/server_reload_files.rs"
+bindings = [
+  { name = "top", ty = "&str", value = "$arg0" },
+  { name = "packs", ty = "&[&horizon_client::datapack::DataPack]", value = "$arg1" },
+  { name = "listener", ty = "&Identifier", value = "$arg2" },
+  { name = "converter", ty = "&FileToIdConverter", value = "$arg3" },
+  { name = "operation", ty = "impl FnOnce(&str, &[&horizon_client::datapack::DataPack], &Identifier, &FileToIdConverter) -> mod_api::__private::reload::ReloadFiles", value = "$operation" },
+]
+
+# Exclusive to KubeJS. Recheck both overlay edits and filter errors on pin changes.
+[[native.mixin]]
+id = "item-tag-layers"
+target = "horizon_client::game::world_entry::Game<'_>::stage_world_tables"
+kind = "OVERWRITE"
+fingerprint = "162b45cf1ba550abe121f1f9360efc19e6253209750ae91c4cbaacee509b4d3e"
+helper = "src/item_tag_layers.rs"
+bindings = [
+  { name = "game", ty = "&mut Game<'_>", value = "self" },
+  { name = "stack", ty = "&functions::PackStack", value = "stack" },
+  { name = "reload", ty = "bool", value = "reload" },
+  { name = "root", ty = "&std::path::Path", value = "root" },
+]
+
+[[native.mixin]]
+id = "remote-stage-receive"
+target = "horizon_client::game::payload_transport::Game<'_>::receive_client_payload"
+kind = "WRAP_OPERATION"
+selector = "self.run_payload"
+require = 1
+ordinal = 0
+helper = "src/remote_receive.rs"
+bindings = [
+  { name = "game", ty = "&mut Game<'_>", value = "$receiver" },
+  { name = "endpoint", ty = "Endpoint", value = "$arg0" },
+  { name = "incoming", ty = "&mut Incoming", value = "$arg1" },
+  { name = "operation", ty = "impl FnOnce(&mut Game<'_>, Endpoint, &mut Incoming) -> bool", value = "$operation" },
+]
+
+[[native.mixin]]
+id = "remote-stage-forget"
+target = "horizon_client::game::remote::Game<'_>::apply_packet"
+kind = "HEAD"
+helper = "src/remote_forget.rs"
+bindings = [
+  { name = "game", ty = "&Game<'_>", value = "&*self" },
+  { name = "packet", ty = "&C", value = "&packet" },
+]

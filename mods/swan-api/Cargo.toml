@@ -1,0 +1,8 @@
+[package]
+name = "swan-api"
+version = "0.1.11"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }

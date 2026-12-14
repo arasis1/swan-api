@@ -1,0 +1,9 @@
+[package]
+name = "kubejs"
+version = "0.1.32"
+edition = "2024"
+license = "LGPL-3.0-only"
+
+[dependencies]
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+jei = { path = "../jei", optional = true }

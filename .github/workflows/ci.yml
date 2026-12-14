@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  HORIZON_SHA: 11cd4438f756aa5ed1fb90802dfde0cf7a9e38be
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-tests:
+    name: Rust Unit Tests (Horizon SDK ${{ env.HORIZON_SHA }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (edition 2024)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Checkout official Horizon SDK pin
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/horizon-rust/horizon.git .horizon-sdk
+          git -C .horizon-sdk checkout "${HORIZON_SHA}"
+
+      - name: Run Rust unit tests (swan-api, jei, kubejs default + jei feature)
+        run: python3 tools/run_tests.py --horizon-sdk .horizon-sdk --target-dir /tmp/swan-target
+
+  tools-check:
+    name: Audit Tools Syntax Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile-check Python scripts
+        run: python -m py_compile tools/*.py
