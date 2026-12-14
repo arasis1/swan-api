@@ -1,6 +1,8 @@
 id = "jei"
 name = "Just Enough Items"
 version = "0.1.0"
+description = "Clean-room item and recipe viewer: search, bookmarks, recipe/usage lookup, tooltips, and ghost drags."
+license = "MIT"
 api = "0.2"
 side = "client"
 capabilities = ["registries"]
@@ -15,13 +17,6 @@ id = "ingredient-list"
 file = "crates/horizon-client/src/game.rs"
 name = "jei_overlay"
 source = "src/native.rs"
-
-[[native.mixin]]
-id = "refresh-recipes"
-target = "horizon_client::game::native_recipes::Game<'_>::recipes_received_now"
-kind = "HEAD"
-helper = "src/refresh.rs"
-bindings = []
 
 [[native.mixin]]
 id = "inventory-overlay"

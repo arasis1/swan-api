@@ -4,9 +4,17 @@ use std::collections::{HashMap,HashSet};
 use std::sync::{Mutex, atomic::{AtomicU64, Ordering}};
 
 mod search;
+pub mod bookmarks;
 pub mod ghost;
+pub mod recipes;
 mod screen;
-pub use screen::{Frame, Mod, frame, hooks, install, runtime, stop, filtered_items, item_under_mouse, fluid_under_mouse};
+pub use bookmarks::{Bookmark, BookmarkBarFrame, BookmarkCell, BookmarkKind, BookmarkList, ToggleResult};
+pub use recipes::{RecipeCounts, RecipeEntry, RecipeIngredient, RecipeKind, RecipeSlot, RecipeViewerFrame, RecipeViewerState, SortMode};
+pub use screen::{
+    Frame, Mod, OverlayFrame, TooltipTarget,
+    frame, overlay_frame, hooks, install, runtime, stop, filtered_items, item_under_mouse, fluid_under_mouse,
+    set_collecting, is_bookmarked, hints_enabled,
+};
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +55,8 @@ pub struct Item {
     pub count: u32,
     pub damage: u32,
     pub names: Vec<String>,
+    pub(crate) display_name: String,
+    pub(crate) mod_display: String,
     mods: Vec<String>,
     tags: Vec<String>,
     tooltip: Vec<String>,
@@ -56,6 +66,10 @@ pub struct Item {
 impl Item {
     pub fn visible(&self) -> bool { !self.tag_hidden && !self.removed }
     pub fn alias(&mut self, alias: &str) { self.names.push(alias.to_lowercase()); }
+    pub fn display_name(&self) -> &str {
+        if self.display_name.is_empty() { &self.id } else { &self.display_name }
+    }
+    pub fn mod_name(&self) -> &str { &self.mod_display }
 }
 
 pub const BUCKET_VOLUME:u32=1000;
@@ -66,6 +80,7 @@ pub struct Fluid {
     pub amount:u32,
     pub display_name:String,
     pub names:Vec<String>,
+    pub(crate) mod_display:String,
     mods:Vec<String>,
     tags:Vec<String>,
     tag_hidden:bool,
@@ -75,6 +90,7 @@ pub struct Fluid {
 impl Fluid {
     pub fn visible(&self)->bool {!self.tag_hidden && !self.removed}
     pub fn alias(&mut self,alias:&str) {self.names.push(alias.to_lowercase());}
+    pub fn mod_name(&self) -> &str { &self.mod_display }
 }
 
 #[derive(Default)]
@@ -93,6 +109,7 @@ pub struct Runtime {
     fluid_positions:HashMap<(String,Option<Value>),usize>,
     fluid_replacements:HashMap<usize,Fluid>,
     pub categories: Vec<Category>,
+    pub recipe_entries: Vec<recipes::RecipeEntry>,
     plugins: Vec<&'static dyn Plugin>,
     positions: HashMap<(String,Option<Value>),usize>,
     live: bool,
@@ -143,12 +160,15 @@ impl Runtime {
         if creative && existing.is_some() {return None;}
         let slot=existing.unwrap_or(self.items.len());
         let (namespace,path) = id.split_once(':').unwrap_or(("minecraft",id));
-        let mut lines = lines().into_iter().map(|l| l.to_lowercase());
+        let raw_lines = lines();
+        let display_name = raw_lines.first().cloned().unwrap_or_default();
+        let mut lines = raw_lines.into_iter().map(|l| l.to_lowercase());
         let name = lines.next().unwrap_or_default();
         let owner = mod_name.to_lowercase();
         let tooltip = lines.filter(|s| ![name.as_str(),owner.as_str(),namespace,path].contains(&s.as_str())).collect();
         let item=Item {
             slot, handle, id:id.into(), components, count:1, damage:0, names:vec![name],
+            display_name, mod_display: mod_name.to_owned(),
             mods:vec![owner.split_whitespace().collect(), namespace.into()],
             tags:tags.iter().map(|t| t.split_once(':').map_or(t.as_str(),|(_,p)|p).to_owned()).collect(),
             tooltip, tag_hidden:block_hidden || tags.iter().any(|t|t==HIDDEN_TAG), removed:false,
@@ -178,6 +198,7 @@ impl Runtime {
         let fluid=Fluid {
             id:id.into(),components,amount,display_name:display_name.into(),
             names:vec![display_name.to_lowercase()],
+            mod_display: mod_name.to_owned(),
             mods:vec![mod_name.to_lowercase().split_whitespace().collect(),namespace.into()],
             tags:tags.iter().map(|t|t.split_once(':').map_or(t.as_str(),|(_,p)|p).to_owned()).collect(),
             tag_hidden:tags.iter().any(|t|t==HIDDEN_TAG),removed:false,
@@ -250,7 +271,109 @@ impl Runtime {
     pub fn filtered(&self, text:&str) -> Vec<usize> {
         search::filter(self,text).into_iter().filter(|&i|i<self.items.len()).collect()
     }
+    pub fn filtered_sorted(&self, text:&str, sort: recipes::SortMode) -> Vec<usize> {
+        search::filter_sorted(self,text,sort).into_iter().filter(|&i|i<self.items.len()).collect()
+    }
     pub fn filtered_fluids(&self,text:&str)->Vec<usize> {
         search::filter(self,text).into_iter().filter_map(|i|i.checked_sub(self.items.len())).collect()
+    }
+
+    /// Add a structured recipe entry for R/U viewer lookup and ensure its category tracks its ID.
+    pub fn add_recipe(&mut self, entry: recipes::RecipeEntry) {
+        let cat = self.category(&entry.category, &[]);
+        if !cat.recipes.iter().any(|id| id == &entry.id) {
+            cat.recipes.push(entry.id.clone());
+        }
+        self.recipe_entries.push(entry);
+    }
+
+    pub fn resolve_item(&self, id: &str, components: &Value) -> Option<usize> {
+        let subtype = vanilla_subtype(id, components)
+            .or_else(|| self.plugins.iter().find_map(|p| p.subtype(id, components)));
+        if let Some(&slot) = self.positions.get(&(id.to_owned(), subtype)) {
+            if self.items.get(slot).is_some_and(Item::visible) {
+                return Some(slot);
+            }
+        }
+        self.items.iter().position(|i| i.id == id && i.visible())
+            .or_else(|| self.items.iter().position(|i| i.id == id))
+    }
+
+    pub fn resolve_fluid(&self, id: &str, components: &Value) -> Option<usize> {
+        let subtype = self.plugins.iter().find_map(|p| p.fluid_subtype(id, components));
+        if let Some(&slot) = self.fluid_positions.get(&(id.to_owned(), subtype)) {
+            if self.fluids.get(slot).is_some_and(Fluid::visible) {
+                return Some(slot);
+            }
+        }
+        self.fluids.iter().position(|f| f.id == id && f.visible())
+            .or_else(|| self.fluids.iter().position(|f| f.id == id))
+    }
+
+    pub fn item_display_name(&self, id: &str) -> Option<&str> {
+        self.items.iter().find(|i| i.id == id).map(Item::display_name)
+    }
+
+    pub fn fluid_display_name(&self, id: &str) -> Option<&str> {
+        self.fluids.iter().find(|f| f.id == id).map(|f| f.display_name.as_str())
+    }
+
+    pub fn recipes_for_item(&self, id: &str, components: &Value) -> Vec<&recipes::RecipeEntry> {
+        let id = recipes::qualify_id(id);
+        let allowed = recipes::visible_recipe_set(self);
+        self.recipe_entries.iter()
+            .filter(|r| recipes::is_entry_visible(self, r, &allowed) && r.produces_item(&id, components))
+            .collect()
+    }
+
+    pub fn uses_for_item(&self, id: &str, components: &Value) -> Vec<&recipes::RecipeEntry> {
+        let id = recipes::qualify_id(id);
+        let allowed = recipes::visible_recipe_set(self);
+        let catalyst_cats: HashSet<&str> = self.visible_categories()
+            .filter(|c| c.catalysts.iter().any(|cat| cat == &id))
+            .map(|c| c.id.as_str())
+            .collect();
+        self.recipe_entries.iter()
+            .filter(|r| recipes::is_entry_visible(self, r, &allowed)
+                && (r.consumes_item(&id, components) || catalyst_cats.contains(r.category.as_str())))
+            .collect()
+    }
+
+    pub fn recipes_for_fluid(&self, id: &str, components: &Value) -> Vec<&recipes::RecipeEntry> {
+        let id = recipes::qualify_id(id);
+        let allowed = recipes::visible_recipe_set(self);
+        self.recipe_entries.iter()
+            .filter(|r| recipes::is_entry_visible(self, r, &allowed) && r.produces_fluid(&id, components))
+            .collect()
+    }
+
+    pub fn uses_for_fluid(&self, id: &str, components: &Value) -> Vec<&recipes::RecipeEntry> {
+        let id = recipes::qualify_id(id);
+        let allowed = recipes::visible_recipe_set(self);
+        self.recipe_entries.iter()
+            .filter(|r| recipes::is_entry_visible(self, r, &allowed) && r.consumes_fluid(&id, components))
+            .collect()
+    }
+
+    pub fn recipes_in_category(&self, category_id: &str) -> Vec<&recipes::RecipeEntry> {
+        let cat = recipes::qualify_id(category_id);
+        let allowed = recipes::visible_recipe_set(self);
+        self.recipe_entries.iter()
+            .filter(|r| r.category == cat && recipes::is_entry_visible(self, r, &allowed))
+            .collect()
+    }
+
+    pub fn item_counts(&self, id: &str, components: &Value) -> recipes::RecipeCounts {
+        recipes::RecipeCounts {
+            recipes: self.recipes_for_item(id, components).len().min(u32::MAX as usize) as u32,
+            uses: self.uses_for_item(id, components).len().min(u32::MAX as usize) as u32,
+        }
+    }
+
+    pub fn fluid_counts(&self, id: &str, components: &Value) -> recipes::RecipeCounts {
+        recipes::RecipeCounts {
+            recipes: self.recipes_for_fluid(id, components).len().min(u32::MAX as usize) as u32,
+            uses: self.uses_for_fluid(id, components).len().min(u32::MAX as usize) as u32,
+        }
     }
 }

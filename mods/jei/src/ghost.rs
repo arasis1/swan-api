@@ -223,10 +223,24 @@ fn areas(h:&dyn ClientHost,view:&ScreenView<'_>)->Vec<Area> {
     areas
 }
 
+pub(crate) fn is_active() -> bool {
+    STATE.with_borrow(|s| s.active.is_some())
+}
+
 pub(crate) fn highlight(h:&dyn ClientHost,e:&mut ScreenRenderPostEvent<'_>) {
     if e.screen.menu.is_none() {return;}
     for area in areas(h,e.screen) {
-        e.draw.fill(area,if contains(area,e.screen.mouse) {0x804cc919} else {0x4013c90a});
+        let hovered = contains(area, e.screen.mouse);
+        let fill = if hovered { 0x804cc919 } else { 0x4013c90a };
+        let border = if hovered { 0xFF7BFF40 } else { 0xB02BE022 };
+        e.draw.fill(area, fill);
+        let [x, y, w, h_] = area;
+        if w >= 2.0 && h_ >= 2.0 {
+            e.draw.fill([x, y, w, 1.0], border);
+            e.draw.fill([x, y + h_ - 1.0, w, 1.0], border);
+            e.draw.fill([x, y + 1.0, 1.0, h_ - 2.0], border);
+            e.draw.fill([x + w - 1.0, y + 1.0, 1.0, h_ - 2.0], border);
+        }
     }
 }
 

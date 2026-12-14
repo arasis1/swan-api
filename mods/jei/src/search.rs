@@ -1,4 +1,4 @@
-use crate::Runtime;
+use crate::{Runtime, recipes::SortMode};
 
 #[derive(Default)]
 struct Group {
@@ -64,6 +64,10 @@ fn matches(item: &Fields, term: &str) -> bool {
 }
 
 pub(super) fn filter(rt: &Runtime, query: &str) -> Vec<usize> {
+    filter_sorted(rt, query, SortMode::Mod)
+}
+
+pub(super) fn filter_sorted(rt: &Runtime, query: &str, sort: SortMode) -> Vec<usize> {
     // One intersection across types, including the negative-only fallback.
     let items:Vec<_>=rt.items.iter().map(|i|Fields{names:&i.names,mods:&i.mods,tags:&i.tags,
         tooltip:&i.tooltip,visible:i.visible()}).chain(rt.fluids.iter().map(|f|Fields{
@@ -81,11 +85,31 @@ pub(super) fn filter(rt: &Runtime, query: &str) -> Vec<usize> {
             g.include.iter().all(|t| matches(item,t)) && !g.exclude.iter().any(|t| matches(item,t))
         ))).then_some(idx)
     }).collect();
-    if !rt.fluids.is_empty() {
-        indices.sort_by_key(|&i| {
-            let m=items[i].mods;
-            (m[1]!="minecraft",&m[0],i>=rt.items.len())
-        });
+    match sort {
+        SortMode::Mod => {
+            if !rt.fluids.is_empty() {
+                indices.sort_by_key(|&i| {
+                    let m=items[i].mods;
+                    (m[1]!="minecraft",&m[0],i>=rt.items.len())
+                });
+            }
+        }
+        SortMode::Name => {
+            indices.sort_by(|&a, &b| {
+                let na = items[a].names.first().map_or("", String::as_str);
+                let nb = items[b].names.first().map_or("", String::as_str);
+                let ia = rt.items.get(a).map(|i| i.id.as_str()).unwrap_or_else(|| rt.fluids[a - rt.items.len()].id.as_str());
+                let ib = rt.items.get(b).map(|i| i.id.as_str()).unwrap_or_else(|| rt.fluids[b - rt.items.len()].id.as_str());
+                na.cmp(nb).then_with(|| ia.cmp(ib))
+            });
+        }
+        SortMode::Id => {
+            indices.sort_by(|&a, &b| {
+                let ia = rt.items.get(a).map(|i| i.id.as_str()).unwrap_or_else(|| rt.fluids[a - rt.items.len()].id.as_str());
+                let ib = rt.items.get(b).map(|i| i.id.as_str()).unwrap_or_else(|| rt.fluids[b - rt.items.len()].id.as_str());
+                ia.cmp(ib).then_with(|| a.cmp(&b))
+            });
+        }
     }
     indices
 }
