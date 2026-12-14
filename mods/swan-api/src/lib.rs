@@ -5,6 +5,7 @@ pub mod crafting;
 pub mod energy;
 pub mod growth;
 pub mod health;
+pub mod load_conditions;
 pub mod placement;
 pub mod potions;
 pub mod respawn;

@@ -1,6 +1,6 @@
 id = "swan_api"
 name = "Swan API"
-version = "0.1.11"
+version = "0.1.12"
 api = "0.2"
 side = "both"
 capabilities = ["registries"]
@@ -172,6 +172,36 @@ fingerprint = "556da2a47c75392b23cb0997a55d892b55c4dfddf0d019472fe55077988204e6"
 helper = "src/potion_wire_preload.rs"
 bindings = [
   { name = "item_data", ty = "&Arc<ItemData>", value = "item_data" },
+]
+
+[[native.mixin]]
+id = "initial-conditions-publish"
+target = "horizon_client::game::load_conditions::content_root_with_conditions"
+kind = "WRAP_OPERATION"
+selector = "horizon_client::mod_content::resource_root_with_conditions"
+ordinal = 0
+require = 1
+helper = "src/load_conditions_publish.rs"
+bindings = [
+  { name = "root", ty = "&std::path::Path", value = "$arg0" },
+  { name = "jars", ty = "&std::path::Path", value = "$arg1" },
+  { name = "mods", ty = "&[horizon_client::mod_content::ContentMod]", value = "$arg2" },
+  { name = "cache", ty = "&std::path::Path", value = "$arg3" },
+  { name = "inventory", ty = "&horizon_mod_package::enabled::EnabledMods", value = "$arg4" },
+  { name = "conditions", ty = "&horizon_world::conditions::LoadConditions", value = "$arg5" },
+  { name = "original", ty = "impl FnOnce(&std::path::Path, &std::path::Path, &[horizon_client::mod_content::ContentMod], &std::path::Path, &horizon_mod_package::enabled::EnabledMods, &horizon_world::conditions::LoadConditions) -> horizon_client::Result<std::path::PathBuf>", value = "$operation" },
+]
+
+[[native.mixin]]
+id = "initial-conditions-sources"
+target = "horizon_client::game::lan::sync::initial_sources"
+kind = "HEAD"
+cancellable = true
+helper = "src/load_conditions_initial.rs"
+bindings = [
+  { name = "root", ty = "&std::path::Path", value = "root" },
+  { name = "item_data", ty = "&ItemData", value = "item_data" },
+  { name = "overlay", ty = "&horizon_world::loot::PackOverlay", value = "overlay" },
 ]
 
 [[native.mixin]]

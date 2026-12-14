@@ -19,7 +19,7 @@ Porting large modded Minecraft ecosystems to Horizon exposes two systemic proble
 
 | Path | Mod / Crate | Version | Rust LOC | License | Role |
 |---|---|---|---:|---|---|
-| [`mods/swan-api`](mods/swan-api) | `swan-api` (`swan_api`) | `0.1.11` | ~3,800 | `MIT OR Apache-2.0` *(data/c: `LGPL-2.1-only`)* | Shared placement, assisted placement, potions, respawn, growth, health, Forge Energy (`FE`), crafting candidates, command parsers, stack queries, and join sync |
+| [`mods/swan-api`](mods/swan-api) | `swan-api` (`swan_api`) | `0.1.12` | ~3,800 | `MIT OR Apache-2.0` *(data/c: `LGPL-2.1-only`)* | Shared placement, assisted placement, potions, respawn, growth, health, Forge Energy (`FE`), crafting candidates, command parsers, stack queries, and join sync |
 | [`mods/kubejs`](mods/kubejs) | `kubejs` | `0.1.32` | ~22,000 | `LGPL-3.0-only` | Native Rust KubeJS parser/compiler for recipes, tags, startup fluids, item modifications, stages, persistent data, chest menus, and server events (zero JS/JVM runtime) |
 | [`mods/jei`](mods/jei) | `jei` | `0.1.0` | ~1,450 | `MIT` | Clean-room client ingredient-list overlay, search, and plugin API (optional `kubejs` viewer integration via `--features jei`) |
 | [`tools/`](tools) | Modpack audit & build utilities | — | Python + Rust | `MIT OR Apache-2.0` | Offline modpack-vs-Horizon catalog/SDK auditor (`audit.py`), KubeJS call-site scanner (`kubejs_calls.py`), FTB Quests graph analyzer (`quest_paths.py`), static block asset helper (`block_assets.py`), and Windows GUI build wrappers |
@@ -80,7 +80,7 @@ python tools/run_tests.py --horizon-sdk .horizon-sdk
 ## Roadmap
 
 - **Swan API (`0.2.x`)**:
-  - Initial world-load recipe condition registry (supporting mod-registered load conditions during startup data loading without dropping conditional recipes)
+  - ~~Initial world-load recipe condition registry~~ *(shipped in `swan-api 0.1.12`)*
   - Shared fluid & inventory capability traits complementing `swan_api::energy::FE`
   - Expanded cross-mod configuration reload and network channel utilities
 - **KubeJS (`0.2.x`)**:
