@@ -11,7 +11,7 @@ env:
 
 jobs:
   rust-tests:
-    name: Rust Unit Tests (Horizon SDK ${{ env.HORIZON_SHA }})
+    name: Rust Unit Tests (Horizon SDK 11cd4438)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
