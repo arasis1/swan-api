@@ -25,11 +25,11 @@ jobs:
           git clone --filter=blob:none --no-checkout https://github.com/horizon-rust/horizon.git .horizon-sdk
           git -C .horizon-sdk checkout "${HORIZON_SHA}"
 
-      - name: Run Rust unit tests (swan-api, jei, kubejs default + jei feature)
+      - name: Run Rust unit tests (all 7 crates + kubejs/jei feature)
         run: python3 tools/run_tests.py --horizon-sdk .horizon-sdk --target-dir /tmp/swan-target
 
   tools-check:
-    name: Audit Tools Syntax Check
+    name: Audit Tools & Static Mod Linter
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -42,3 +42,6 @@ jobs:
 
       - name: Compile-check Python scripts
         run: python -m py_compile tools/*.py
+
+      - name: Run static Horizon mod linter across all crates
+        run: python tools/lint_mod.py --all

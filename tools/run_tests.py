@@ -1,9 +1,9 @@
-"""Run unit tests for swan-api, jei, and kubejs in a unified Cargo workspace.
+"""Run unit tests for all infrastructure crates in a unified Cargo workspace.
 
 Each mod's Cargo.toml keeps the official Horizon Launcher relative SDK path
 (`.horizon/sdk/api/crates/horizon-mod-api`). Staging a temporary unified workspace
 avoids duplicate path-dependency collisions when testing cross-crate features such
-as `kubejs --features jei`.
+as `kubejs --features jei`, `kubejs_curios`, `renderjs`, and `bookshelf`.
 """
 import argparse
 from pathlib import Path
@@ -36,10 +36,19 @@ def main() -> int:
         return 2
 
     sdk_posix = sdk_api.as_posix()
+    mods = (
+        "swan-api",
+        "jei",
+        "kubejs",
+        "curios",
+        "kubejs_curios",
+        "renderjs",
+        "bookshelf",
+    )
     with tempfile.TemporaryDirectory(prefix="swan-api-test-") as tmp:
         stage = Path(tmp)
         (stage / "mods").mkdir()
-        for mod in ("swan-api", "jei", "kubejs"):
+        for mod in mods:
             dst = stage / "mods" / mod
             shutil.copytree(
                 repo_root / "mods" / mod,
@@ -52,8 +61,9 @@ def main() -> int:
                 text.replace(".horizon/sdk/api/crates/horizon-mod-api", sdk_posix),
                 encoding="utf-8",
             )
+        members = ", ".join(f'"mods/{m}"' for m in mods)
         (stage / "Cargo.toml").write_text(
-            '[workspace]\nresolver = "3"\nmembers = ["mods/swan-api", "mods/jei", "mods/kubejs"]\n',
+            f'[workspace]\nresolver = "3"\nmembers = [{members}]\n',
             encoding="utf-8",
         )
 
@@ -62,7 +72,15 @@ def main() -> int:
             base_cmd += ["--target-dir", str(args.target_dir.resolve())]
 
         for extra in (
-            ["-p", "swan-api", "-p", "jei", "-p", "kubejs"],
+            [
+                "-p", "swan-api",
+                "-p", "jei",
+                "-p", "kubejs",
+                "-p", "curios",
+                "-p", "kubejs-curios",
+                "-p", "renderjs",
+                "-p", "bookshelf",
+            ],
             ["-p", "kubejs", "--features", "kubejs/jei"],
         ):
             cmd = base_cmd + extra

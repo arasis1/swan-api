@@ -1,0 +1,107 @@
+id = "renderjs"
+name = "RenderJS"
+version = "2101.2.4"
+license = "MIT"
+description = "RenderJS 2101.2.4 client GUI, screen and item decoration callbacks (partial)."
+authors = ["chen_1335"]
+api = "0.2"
+side = "both"
+capabilities = ["registries"]
+
+[dependencies]
+kubejs = "^0.1.33"
+
+[native]
+game = "26.3"
+horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+
+[[native.mixin]]
+id = "camera-hand-during-gui-post"
+target = "horizon_client::game::native_hooks::render_gui_post::Game<'_>::native_render_gui_post"
+kind = "WRAP_OPERATION"
+selector = "self.fire_render_gui_post"
+ordinal = 0
+require = 1
+helper = "src/camera_native.rs"
+bindings = [
+  { name = "game", ty = "&Game<'_>", value = "$receiver" },
+  { name = "draw", ty = "&mut HudBatch", value = "$arg0" },
+  { name = "corners", ty = "&mut Corners", value = "$arg1" },
+  { name = "original", ty = "impl FnOnce(&Game<'_>, &mut HudBatch, &mut Corners) -> ()", value = "$operation" },
+]
+
+[[native.mixin]]
+id = "after-item-decorations"
+target = "horizon_client::game::native_hooks::base::Game<'_>::native_item_decorations"
+kind = "WRAP_OPERATION"
+selector = "self.fire_item_decorations"
+ordinal = 0
+require = 1
+helper = "src/decorations_native.rs"
+bindings = [
+  { name = "game", ty = "&Game<'_>", value = "$receiver" },
+  { name = "stack", ty = "&ItemStack", value = "$arg0" },
+  { name = "x", ty = "f32", value = "$arg1" },
+  { name = "y", ty = "f32", value = "$arg2" },
+  { name = "draw", ty = "&mut HudBatch", value = "$arg3" },
+  { name = "original", ty = "impl FnOnce(&Game<'_>, &ItemStack, f32, f32, &mut HudBatch) -> ()", value = "$operation" },
+]
+
+[[native.mixin]]
+id = "transform-text"
+target = "horizon_client::game::native_hooks::base::Game<'_>::native_text"
+kind = "HEAD"
+cancellable = true
+helper = "src/transform_text.rs"
+bindings = [
+  { name = "game", ty = "&Game<'_>", value = "self" },
+  { name = "batch", ty = "&mut HudBatch", value = "&mut *batch" },
+  { name = "text", ty = "&str", value = "text" },
+  { name = "at", ty = "[f32; 2]", value = "at" },
+  { name = "color", ty = "u32", value = "argb" },
+  { name = "shadow", ty = "bool", value = "shadow" },
+]
+
+[[native.mixin]]
+id = "transform-sprite"
+target = "horizon_client::game::native_hooks::base::Game<'_>::native_sprite"
+kind = "HEAD"
+cancellable = true
+helper = "src/transform_sprite.rs"
+bindings = [
+  { name = "game", ty = "&Game<'_>", value = "self" },
+  { name = "batch", ty = "&mut HudBatch", value = "&mut *batch" },
+  { name = "name", ty = "&str", value = "name" },
+  { name = "src", ty = "[f32; 4]", value = "src" },
+  { name = "dst", ty = "[f32; 4]", value = "dst" },
+  { name = "tint", ty = "Option<u32>", value = "tint" },
+]
+
+[[native.mixin]]
+id = "transform-item"
+target = "horizon_client::game::native_hooks::base::Game<'_>::native_item"
+kind = "HEAD"
+cancellable = true
+helper = "src/transform_item.rs"
+bindings = [
+  { name = "game", ty = "&Game<'_>", value = "self" },
+  { name = "batch", ty = "&mut HudBatch", value = "&mut *batch" },
+  { name = "item", ty = "&str", value = "item" },
+  { name = "at", ty = "[f32; 2]", value = "at" },
+  { name = "size", ty = "f32", value = "size" },
+]
+
+[[native.mixin]]
+id = "transform-item-stack"
+target = "horizon_client::game::native_hooks::base::Game<'_>::native_item_stack"
+kind = "HEAD"
+cancellable = true
+helper = "src/transform_item_stack.rs"
+bindings = [
+  { name = "game", ty = "&Game<'_>", value = "self" },
+  { name = "batch", ty = "&mut HudBatch", value = "&mut *batch" },
+  { name = "stack", ty = "&ItemStack", value = "stack" },
+  { name = "at", ty = "[f32; 2]", value = "at" },
+  { name = "size", ty = "f32", value = "size" },
+]

@@ -1,0 +1,17 @@
+id = "bookshelf"
+name = "Bookshelf"
+version = "21.1.81"
+license = "LGPL-2.1-only"
+description = "Bookshelf is a library mod that provides code, frameworks, and utilities for other mods. Many mods make use of Bookshelf and are powered by its code."
+authors = ["Darkhax"]
+api = "0.2"
+side = "both"
+capabilities = ["registries"]
+
+[dependencies]
+swan_api = "^0.1.14"
+
+[native]
+game = "26.3"
+horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

@@ -1,0 +1,17 @@
+[package]
+# Upstream: renderjs-neoforge-2101.2.4.jar (2101.2.4), license: MIT
+name = "renderjs"
+version = "2101.2.4"
+edition = "2024"
+license = "MIT"
+description = "RenderJS for Horizon 26.3"
+publish = false
+
+[lib]
+
+[dependencies]
+kubejs = { path = "../kubejs" }
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+
+[dev-dependencies]
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api", features = ["testing"] }

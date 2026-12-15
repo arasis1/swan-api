@@ -1,0 +1,18 @@
+id = "kubejs_curios"
+name = "KubeJSCurios"
+version = "1.0.4"
+license = "MIT"
+description = "Horizon 26.3 port of KubeJSCurios (1.0.4)."
+authors = ["zhaiji"]
+api = "0.2"
+side = "both"
+capabilities = ["registries"]
+
+[dependencies]
+curios = "^0.1.1"
+kubejs = "^0.1.46"
+
+[native]
+game = "26.3"
+horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

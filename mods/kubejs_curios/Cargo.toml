@@ -1,0 +1,16 @@
+[package]
+# Upstream: kubejs_curios_neoforge_1.21.1-1.0.4.jar (1.0.4), license: MIT
+name = "kubejs-curios"
+version = "1.0.4"
+edition = "2024"
+license = "MIT"
+description = "KubeJSCurios for Horizon 26.3"
+publish = false
+
+[lib]
+
+[dependencies]
+curios = { path = "../curios", version = "^0.1.1" }
+kubejs = { path = "../kubejs", version = "^0.1.46" }
+regex = "=1.13.1"
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }

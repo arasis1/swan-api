@@ -1,0 +1,14 @@
+[package]
+# Upstream: bookshelf-neoforge-1.21.1-21.1.81.jar (21.1.81), license: LGPL-2.1-only
+name = "bookshelf"
+version = "21.1.81"
+edition = "2024"
+license = "LGPL-2.1-only"
+description = "Bookshelf is a library mod that provides code, frameworks, and utilities for other mods. Many mods make use of Bookshelf and are powered by its code."
+publish = false
+
+[lib]
+
+[dependencies]
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+swan_api = { package = "swan-api", path = "../swan-api" }
