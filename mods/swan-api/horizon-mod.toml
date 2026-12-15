@@ -1,6 +1,6 @@
 id = "swan_api"
 name = "Swan API"
-version = "0.1.12"
+version = "0.1.15"
 api = "0.2"
 side = "both"
 capabilities = ["registries"]
@@ -192,6 +192,49 @@ bindings = [
   { name = "original", ty = "impl FnOnce(&std::path::Path, &std::path::Path, &[horizon_client::mod_content::ContentMod], &std::path::Path, &horizon_mod_package::enabled::EnabledMods, &horizon_world::conditions::LoadConditions) -> horizon_client::Result<std::path::PathBuf>", value = "$operation" },
 ]
 
+[[native.module]]
+id = "recipe-sources"
+file = "crates/horizon-client/src/game/network/lan/sync.rs"
+name = "pack_recipe_sources"
+source = "src/recipe_sources_native.rs"
+
+[[native.mixin]]
+id = "recipe-server-sources"
+target = "horizon_client::game::lan::sync::server_sources"
+kind = "HEAD"
+cancellable = true
+helper = "src/recipe_server_sources.rs"
+bindings = [
+  { name = "root", ty = "&std::path::Path", value = "root" },
+  { name = "item_data", ty = "&ItemData", value = "item_data" },
+  { name = "overlay", ty = "&horizon_world::loot::PackOverlay", value = "overlay" },
+]
+
+[[native.mixin]]
+id = "recipe-prepare-server-sources"
+target = "horizon_client::game::lan::sync::prepare_server_sources"
+kind = "HEAD"
+cancellable = true
+helper = "src/recipe_prepare_server_sources.rs"
+bindings = [
+  { name = "root", ty = "&std::path::Path", value = "root" },
+  { name = "item_data", ty = "&ItemData", value = "item_data" },
+  { name = "overlay", ty = "&horizon_world::loot::PackOverlay", value = "overlay" },
+]
+
+[[native.mixin]]
+id = "recipe-load-sources"
+target = "horizon_client::game::lan::sync::load_sources"
+kind = "HEAD"
+cancellable = true
+helper = "src/recipe_load_sources.rs"
+bindings = [
+  { name = "root", ty = "&std::path::Path", value = "root" },
+  { name = "item_data", ty = "&ItemData", value = "item_data" },
+  { name = "origin", ty = "horizon_world::native_load_context::DataLoadOrigin", value = "origin" },
+  { name = "overlay", ty = "&horizon_world::loot::PackOverlay", value = "overlay" },
+]
+
 [[native.mixin]]
 id = "initial-conditions-sources"
 target = "horizon_client::game::lan::sync::initial_sources"
@@ -202,6 +245,26 @@ bindings = [
   { name = "root", ty = "&std::path::Path", value = "root" },
   { name = "item_data", ty = "&ItemData", value = "item_data" },
   { name = "overlay", ty = "&horizon_world::loot::PackOverlay", value = "overlay" },
+]
+
+[[native.mixin]]
+id = "initial-conditions-world-rest"
+target = "horizon_client::game::world_rest::load_world_rest"
+kind = "OVERWRITE"
+fingerprint = "7be0ee7836d2ea08cb2285920915f2da21ceb5339cf4b39f6e9168a28e731421"
+helper = "src/load_conditions_world_rest.rs"
+bindings = [
+  { name = "resource_root", ty = "&horizon_assets::resource_source::ResourceRoot", value = "resource_root" },
+  { name = "resources", ty = "&Resources", value = "resources" },
+  { name = "assets", ty = "&Assets", value = "assets" },
+  { name = "behaviour_json", ty = "&serde_json::Value", value = "behaviour_json" },
+  { name = "gameplay_projection", ty = "&[horizon_client::blocks::GameplayProjection]", value = "gameplay_projection" },
+  { name = "entity_models", ty = "Option<&horizon_client::mobs::EntityModelDocument>", value = "entity_models" },
+  { name = "item_defaults", ty = "&horizon_world::item_defaults::ItemDefaults", value = "item_defaults" },
+  { name = "visibility", ty = "horizon_world::block_render::FaceVisibility", value = "visibility" },
+  { name = "progress", ty = "&Progress", value = "progress" },
+  { name = "started", ty = "Instant", value = "started" },
+  { name = "draws", ty = "bool", value = "draws" },
 ]
 
 [[native.mixin]]

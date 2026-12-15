@@ -25,6 +25,75 @@ fn spread(value: &str) -> Option<(usize, &str)> {
     Some((count as usize, id))
 }
 
+// Select the result type at compile time. Recipe callers build only JSON.
+// TagParser.type falls back to StringTag for unrecognized or overflowing
+// integers. Keep the existing JSON reader's stricter errors and finite floats.
+trait SnbtOutput: Sized {
+    const NBT: bool;
+    type Fields: Default;
+    fn insert(fields: &mut Self::Fields, key: String, value: Self);
+    fn compound(fields: Self::Fields) -> Self;
+    fn list(array: Option<u8>, values: Vec<Self>) -> Self;
+    fn string(v: String) -> Self;
+    fn boolean(v: bool) -> Self;
+    fn byte(v: i8) -> Self;
+    fn short(v: i16) -> Self;
+    fn int(v: i32) -> Self;
+    fn long(v: i64) -> Self;
+    fn float(v: f32) -> Self;
+    fn double(v: f64) -> Self;
+}
+
+impl SnbtOutput for Value {
+    const NBT: bool = false;
+    type Fields = serde_json::Map<String, Value>;
+    fn insert(fields: &mut Self::Fields, key: String, value: Self) {
+        fields.insert(key, value);
+    }
+    fn compound(fields: Self::Fields) -> Self { Self::Object(fields) }
+    fn list(_: Option<u8>, values: Vec<Self>) -> Self { Self::Array(values) }
+    fn string(v: String) -> Self { Self::String(v) }
+    fn boolean(v: bool) -> Self { Self::Bool(v) }
+    fn byte(v: i8) -> Self { v.into() }
+    fn short(v: i16) -> Self { v.into() }
+    fn int(v: i32) -> Self { v.into() }
+    fn long(v: i64) -> Self { v.into() }
+    fn float(v: f32) -> Self { v.into() }
+    fn double(v: f64) -> Self { v.into() }
+}
+
+impl SnbtOutput for mod_api::Tag {
+    const NBT: bool = true;
+    type Fields = mod_api::Compound;
+    fn insert(fields: &mut Self::Fields, key: String, value: Self) {
+        fields.insert(key.as_str().into(), value);
+    }
+    fn compound(fields: Self::Fields) -> Self { Self::Compound(fields) }
+    fn list(array: Option<u8>, values: Vec<Self>) -> Self {
+        // The parser enforces the declared element type before pushing.
+        match array {
+            Some(b'B') => Self::ByteArray(values.into_iter().map(|v| match v {
+                Self::Byte(n) => n as u8, _ => unreachable!(),
+            }).collect()),
+            Some(b'I') => Self::IntArray(values.into_iter().map(|v| match v {
+                Self::Int(n) => n, _ => unreachable!(),
+            }).collect()),
+            Some(b'L') => Self::LongArray(values.into_iter().map(|v| match v {
+                Self::Long(n) => n, _ => unreachable!(),
+            }).collect()),
+            _ => Self::List(values),
+        }
+    }
+    fn string(v: String) -> Self { Self::String(v.as_str().into()) }
+    fn boolean(v: bool) -> Self { Self::Byte(i8::from(v)) }
+    fn byte(v: i8) -> Self { Self::Byte(v) }
+    fn short(v: i16) -> Self { Self::Short(v) }
+    fn int(v: i32) -> Self { Self::Int(v) }
+    fn long(v: i64) -> Self { Self::Long(v) }
+    fn float(v: f32) -> Self { Self::Float(if v == 0.0 { 0 } else { v.to_bits() }) }
+    fn double(v: f64) -> Self { Self::Double(if v == 0.0 { 0 } else { v.to_bits() }) }
+}
+
 // DataComponentWrapper.readPatch reads one TagParser value per assignment.
 // Parse the decoded string separately from JavaScript (different escapes,
 // delimiters and numeric suffixes). Component codecs stay with their owners.
@@ -66,17 +135,17 @@ impl Snbt<'_> {
         Ok(token.into())
     }
 
-    fn value(&mut self, depth: usize) -> Result<(u8, Value), &'static str> {
+    fn value<T: SnbtOutput>(&mut self, depth: usize) -> Result<(u8, T), &'static str> {
         if depth >= 48 { return Err("component nesting limit exceeded"); }
         if self.eat('{') {
-            let mut fields = serde_json::Map::new();
+            let mut fields = T::Fields::default();
             while !self.eat('}') {
                 let key = self.word()?;
                 if key.is_empty() || !self.eat(':') { return Err("invalid SNBT field"); }
-                fields.insert(key, self.value(depth + 1)?.1);
+                T::insert(&mut fields, key, self.value::<T>(depth + 1)?.1);
                 if !self.eat(',') && !self.0.starts_with('}') { return Err("expected end of compound"); }
             }
-            return Ok((b'{', Value::Object(fields)));
+            return Ok((b'{', T::compound(fields)));
         }
         if self.eat('[') {
             // TagParser typed arrays require the matching numeric tag on every element.
@@ -88,18 +157,18 @@ impl Snbt<'_> {
             let mut list = Vec::new();
             let mut kind = array.map(|k| k.to_ascii_lowercase());
             while !self.eat(']') {
-                let (ty, val) = self.value(depth + 1)?;
+                let (ty, val) = self.value::<T>(depth + 1)?;
                 if kind.replace(ty).is_some_and(|k| k != ty) { return Err("mixed SNBT list types"); }
                 list.push(val);
                 if !self.eat(',') && !self.0.starts_with(']') { return Err("unsupported or malformed SNBT list"); }
             }
-            return Ok((array.unwrap_or(b'['), Value::Array(list)));
+            return Ok((array.unwrap_or(b'['), T::list(array, list)));
         }
         let string = self.0.starts_with(['"', '\'']);
         let token = self.word()?;
-        if string { return Ok((b'S', Value::String(token))); }
+        if string { return Ok((b'S', T::string(token))); }
         if token.eq_ignore_ascii_case("true") || token.eq_ignore_ascii_case("false") {
-            return Ok((b'b', Value::Bool(token.eq_ignore_ascii_case("true"))));
+            return Ok((b'b', T::boolean(token.eq_ignore_ascii_case("true"))));
         }
         let last = token.as_bytes().last().unwrap().to_ascii_lowercase();
         let (num, ty) = match last {
@@ -108,23 +177,45 @@ impl Snbt<'_> {
             _ => (token.as_str(), b'i'),
         };
         if !num.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.')) {
-            return Ok((b'S', Value::String(token)));
+            return Ok((b'S', T::string(token)));
+        }
+        if T::NBT {
+            let digits = num.strip_prefix(['+', '-']).unwrap_or(num);
+            let integer = !matches!(ty, b'd' | b'f');
+            if (integer && digits.len() > 1 && digits.starts_with('0'))
+                || (!integer && !digits.starts_with(|c: char| c.is_ascii_digit() || c == '.'))
+            {
+                return Ok((b'S', T::string(token)));
+            }
         }
         let value = match ty {
-            b'd' => num.parse::<f64>().ok().filter(|x| x.is_finite()).map(Value::from),
-            b'f' => num.parse::<f32>().ok().filter(|x| x.is_finite()).map(Value::from),
-            b'l' => num.parse::<i64>().ok().map(Value::from),
-            b'b' => num.parse::<i8>().ok().map(Value::from),
-            b's' => num.parse::<i16>().ok().map(Value::from),
-            _ => num.parse::<i32>().ok().map(Value::from),
+            b'd' => num.parse::<f64>().ok().filter(|x| T::NBT || x.is_finite()).map(T::double),
+            b'f' => num.parse::<f32>().ok().filter(|x| T::NBT || x.is_finite()).map(T::float),
+            b'l' => num.parse::<i64>().ok().map(T::long),
+            b'b' => num.parse::<i8>().ok().map(T::byte),
+            b's' => num.parse::<i16>().ok().map(T::short),
+            _ => num.parse::<i32>().ok().map(T::int),
         };
-        Ok((ty, value.ok_or("unsupported SNBT number")?))
+        match value {
+            Some(v) => Ok((ty, v)),
+            None if T::NBT => Ok((b'S', T::string(token))),
+            None => Err("unsupported SNBT number"),
+        }
     }
 }
 
 /// Read decoded bracket assignments in source order. Consumers retain their
 /// own duplicate policy, ingredient strictness and component codecs.
 pub fn component_assignments(patch: &str) -> Result<Vec<(String, Value)>, &'static str> {
+    assignments(patch)
+}
+
+/// Read the same ordered assignments as NBT, before component codecs run.
+pub fn component_tag_assignments(patch: &str) -> Result<Vec<(String, mod_api::Tag)>, &'static str> {
+    assignments(patch)
+}
+
+fn assignments<T: SnbtOutput>(patch: &str) -> Result<Vec<(String, T)>, &'static str> {
     let mut reader = Snbt(patch);
     let mut entries = Vec::new();
     if reader.eat('[') {
@@ -132,13 +223,13 @@ pub fn component_assignments(patch: &str) -> Result<Vec<(String, Value)>, &'stat
             let (key, rest) = reader.0.split_once('=').ok_or("expected output component assignment")?;
             let key = super::filter::resource(key.trim()).map_err(|_| "invalid output component ID")?;
             reader.0 = rest;
-            let value = reader.value(0)?.1;
+            let value = reader.value::<T>(0)?.1;
             entries.push((key, value));
             if !reader.eat(',') && !reader.0.starts_with(']') { return Err("expected end of output patch"); }
         }
     }
     if reader.0.starts_with('{') {
-        entries.push(("minecraft:custom_data".to_owned(), reader.value(0)?.1));
+        entries.push(("minecraft:custom_data".to_owned(), reader.value::<T>(0)?.1));
     }
     if !reader.0.trim().is_empty() { return Err("unexpected output component suffix"); }
     Ok(entries)
@@ -447,6 +538,46 @@ mod tests {
             let stack = cursor(source).result_stack().unwrap();
             assert_eq!(serde_json::from_str::<Value>(&stack).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn component_tags_preserve_nested_types_and_assignment_order() {
+        use mod_api::Tag;
+        let patch = r#"[x:a=1b,x:b=1s,x:a=1,x:c=1L,x:d=1F,x:e=1d,x:f='1b']{n:[{b:[B;-1B,true],i:[I;],l:[L;9007199254740993L]}]}"#;
+        let entries = component_tag_assignments(patch).unwrap();
+        assert_eq!(entries, vec![
+            ("x:a".into(), Tag::Byte(1)),
+            ("x:b".into(), Tag::Short(1)),
+            ("x:a".into(), Tag::Int(1)),
+            ("x:c".into(), Tag::Long(1)),
+            ("x:d".into(), Tag::Float(1f32.to_bits())),
+            ("x:e".into(), Tag::Double(1f64.to_bits())),
+            ("x:f".into(), Tag::String("1b".into())),
+            ("minecraft:custom_data".into(), Tag::Compound(mod_api::Compound::from([
+                ("n".into(), Tag::List(vec![Tag::Compound(mod_api::Compound::from([
+                    ("b".into(), Tag::ByteArray(vec![255, 1])),
+                    ("i".into(), Tag::IntArray(vec![])),
+                    ("l".into(), Tag::LongArray(vec![9007199254740993])),
+                ]))])),
+            ]))),
+        ]);
+        let json = component_assignments(patch).unwrap();
+        assert_eq!(json[7].1["n"][0]["b"], serde_json::json!([-1, true]));
+        for invalid in ["[x:a=[I;1b]]", "[x:a=[1,1L]]", "[x:a=[L;2]]", "[x:a=[B;1]]"] {
+            assert!(component_tag_assignments(invalid).is_err());
+            assert!(component_assignments(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn tag_parser_numeric_fallback_does_not_change_json_policy() {
+        use mod_api::Tag;
+        for word in ["01", "128b", "1e2", "2147483648"] {
+            let patch = format!("[a={word}]");
+            assert_eq!(component_tag_assignments(&patch).unwrap()[0].1, Tag::String(word.into()));
+        }
+        assert_eq!(component_assignments("[a=01]").unwrap()[0].1, Value::from(1));
+        assert!(component_assignments("[a=128b]").is_err());
     }
 
     #[test]

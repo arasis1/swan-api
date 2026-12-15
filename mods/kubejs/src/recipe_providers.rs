@@ -1,7 +1,7 @@
 //! Recipe owners publish immutable constructors at startup. The active
 //! providers and their original recipe tables are selected per server reload.
 use crate::recipes::{BuilderStep, ProviderIdCounters, SchemaCall, SchemaProvider};
-use mod_api::{Host, ServerReloadContext, serde_json::{self, Value}};
+use mod_api::{Host, ServerReloadContext, serde_json::Value};
 use std::{collections::{BTreeMap, HashSet}, sync::{Arc, Mutex}};
 
 #[path = "recipe_outputs.rs"]
@@ -29,14 +29,61 @@ pub struct Provider {
     pub originals: fn() -> Vec<(String, Value)>,
 }
 
+pub type IngredientMatcher =
+    fn(&Value, &str, &std::collections::HashMap<String, HashSet<String>>) -> Result<bool, String>;
+
+pub struct IngredientProvider {
+    pub owner: &'static str,
+    pub kind: &'static str,
+    pub matches: IngredientMatcher,
+}
+
 type DynamicSchema = Arc<dyn SchemaProvider + Send + Sync>;
 type Factory = fn(&dyn Fn(&str) -> bool) -> DynamicSchema;
-type Registrations = BTreeMap<&'static str, (&'static Provider, Option<Factory>)>;
+#[derive(Clone, Default)]
+struct Registration {
+    fallback: Option<&'static Provider>,
+    explicit: Option<(&'static Provider, Option<Factory>)>,
+}
+type Registrations = BTreeMap<&'static str, Registration>;
+type IngredientRegistrations = BTreeMap<&'static str, &'static IngredientProvider>;
 static REGISTERED: Mutex<Registrations> = Mutex::new(BTreeMap::new());
+static INGREDIENTS: Mutex<IngredientRegistrations> = Mutex::new(BTreeMap::new());
+
+/// Call from Hooks::register. Registers a custom ingredient matcher for KubeJS input filters.
+pub fn register_ingredient(provider: &'static IngredientProvider) -> Result<(), String> {
+    let mut all = INGREDIENTS.lock().unwrap_or_else(|p| p.into_inner());
+    let existing = *all.entry(provider.kind).or_insert(provider);
+    if !std::ptr::eq(existing, provider) {
+        return Err(format!("duplicate ingredient provider for {}", provider.kind));
+    }
+    Ok(())
+}
+
+/// Match a canonical item id or `#tag` against a KubeJS input selector using the active tag overlay.
+pub fn matches_ingredient_key(
+    key: &str,
+    selector: &str,
+    tags: &std::collections::HashMap<String, HashSet<String>>,
+) -> bool {
+    crate::recipes::replacement::intersects(key, selector, tags)
+}
 
 /// Call from Hooks::register. No instance paths or live recipe data are shared.
 pub fn register(provider: &'static Provider) -> Result<(), String> {
     insert(provider, None)
+}
+
+/// Register the original serializer's UnknownKubeRecipe lookups. Its schema
+/// identifies raw JSON via raw_json_id. While enabled, this owner supplies
+/// originals exactly once, even when an addon supplies the component schema.
+pub fn register_fallback(provider: &'static Provider) -> Result<(), String> {
+    let mut all = REGISTERED.lock().unwrap_or_else(|p| p.into_inner());
+    let existing = all.entry(provider.serializer).or_default().fallback.get_or_insert(provider);
+    if !std::ptr::eq(*existing, provider) {
+        return Err(format!("duplicate fallback recipe provider for {}", provider.serializer));
+    }
+    Ok(())
 }
 
 /// Select the owner's schema once per active snapshot, before reading scripts.
@@ -46,7 +93,7 @@ pub fn register_dynamic(provider: &'static Provider, factory: Factory) -> Result
 
 fn insert(provider: &'static Provider, factory: Option<Factory>) -> Result<(), String> {
     let mut all = REGISTERED.lock().unwrap_or_else(|p| p.into_inner());
-    let (existing, previous) = *all.entry(provider.serializer).or_insert((provider, factory));
+    let (existing, previous) = *all.entry(provider.serializer).or_default().explicit.get_or_insert((provider, factory));
     let same_factory = match (previous, factory) {
         (None, None) => true,
         (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
@@ -58,8 +105,18 @@ fn insert(provider: &'static Provider, factory: Option<Factory>) -> Result<(), S
     Ok(())
 }
 
+#[derive(Clone)]
+struct Selected {
+    source: &'static Provider,
+    schema: &'static (dyn SchemaProvider + Sync),
+    dynamic: Option<DynamicSchema>,
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct Active(BTreeMap<&'static str, (&'static Provider, Option<DynamicSchema>)>);
+pub(crate) struct Active(
+    BTreeMap<&'static str, Selected>,
+    BTreeMap<&'static str, &'static IngredientProvider>,
+);
 
 impl Active {
     pub fn for_host(host: &dyn Host) -> Self {
@@ -69,14 +126,30 @@ impl Active {
     pub(crate) fn for_enabled(enabled: &dyn Fn(&str) -> bool) -> Self {
         // Release the registry lock before calling either host or owner code.
         let providers = REGISTERED.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        Self(providers.into_iter().filter_map(|(name, (p, factory))| {
-            enabled(p.owner).then(|| (name, (p, factory.map(|select| select(enabled)))))
-        }).collect())
+        let ingredients = INGREDIENTS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        Self(
+            providers.into_iter().filter_map(|(name, registration)| {
+                let source = registration.fallback.filter(|p| enabled(p.owner));
+                let (provider, factory) = registration.explicit.filter(|(p, _)| enabled(p.owner))
+                    .or_else(|| source.map(|p| (p, None)))?;
+                Some((name, Selected {
+                    source: source.unwrap_or(provider),
+                    schema: provider.schema,
+                    dynamic: factory.map(|select| select(enabled)),
+                }))
+            }).collect(),
+            ingredients.into_iter().filter(|(_, p)| enabled(p.owner)).collect(),
+        )
+    }
+
+    pub(crate) fn ingredient(&self, kind: &str) -> Option<IngredientMatcher> {
+        self.1.get(kind).map(|p| p.matches)
     }
 
     pub fn table<'a>(&'a self, context: Option<&'a ServerReloadContext>) -> Result<Table<'a>, String> {
         let mut rows = BTreeMap::new();
-        for (p, _) in self.0.values() {
+        for selected in self.0.values() {
+            let p = selected.source;
             for (id, json) in (p.originals)() {
                 let key = mod_api::Identifier::parse(&id).map_err(|_| format!("invalid recipe id {id}"))?;
                 if context.is_some_and(|ctx| ctx.read(&key).is_some()) {
@@ -109,16 +182,33 @@ pub(crate) struct Table<'a> {
 
 impl Active {
     fn schema(&self, name: &str) -> Result<&dyn SchemaProvider, String> {
-        let (provider, selected) = self.0.get(name)
+        let selected = self.0.get(name)
             .ok_or_else(|| format!("missing recipe schema provider for {name}"))?;
-        Ok(match selected {
+        Ok(match &selected.dynamic {
             Some(schema) => schema.as_ref(),
-            None => provider.schema,
+            None => selected.schema,
         })
     }
 }
 
 impl Table<'_> {
+    pub(crate) fn output_filter(&self, filter: &Value) -> Result<(Option<String>, HashSet<String>), String> {
+        use crate::recipes::filter::{Provider as _, Role};
+        let one = filter.as_object().ok_or("expected a recipe selector")?;
+        if one.len() != 1 + usize::from(one.contains_key("type")) {
+            return Err("output removal only supports an optional recipe type".into());
+        }
+        let kind = one.get("type").map(|v| crate::recipes::filter::resource(
+            v.as_str().ok_or("expected a literal recipe type")?)).transpose()?;
+        // The aggregated removal sets hold qualified item IDs, not tag selectors.
+        let output = &filter["output"];
+        let entries = output.as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(output));
+        if entries.iter().any(|v| !v.as_str().is_some_and(|id| id.contains(':') && mod_api::Identifier::parse(id).is_ok())) {
+            return Err("expected qualified item output".into());
+        }
+        Ok((kind, self.bind(Role::Output, output)?))
+    }
+
     fn schema(&self, name: &str) -> Result<&dyn SchemaProvider, String> {
         self.active.schema(name)
     }
@@ -174,16 +264,10 @@ impl SchemaProvider for Table<'_> {
             return Ok(());
         }
         let one = filter.as_object().ok_or("expected a recipe selector")?;
-        if let Some(output) = one.get("output") {
-            use crate::recipes::filter::{Provider as _, Role};
-            if one.len() != 1 + usize::from(one.contains_key("type")) {
-                return Err("output removal only supports an optional recipe type".into());
-            }
-            let items = self.bind(Role::Output, output)?;
+        if one.contains_key("output") {
+            let (kind, items) = self.output_filter(filter)?;
             // Union separate removals only within the same serializer scope.
-            if let Some(kind) = one.get("type") {
-                let kind = kind.as_str().ok_or("expected a literal recipe type")?;
-                let kind = crate::recipes::filter::resource(kind)?;
+            if let Some(kind) = kind {
                 self.typed_outputs.borrow_mut().entry(kind).or_default().extend(items);
             } else {
                 self.outputs.borrow_mut().extend(items);

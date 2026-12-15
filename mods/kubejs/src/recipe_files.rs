@@ -13,7 +13,13 @@ use crate::{item_modification, recipe_providers::{Active, Table}, recipes::{Edit
 
 type Files = Vec<(String, Vec<u8>)>;
 
+// Any namespace owner may be first in Hooks::items. Share the same pending
+// scripts until finish_startup takes them, without a second read or parse.
+static ITEM_INPUT: OnceLock<Arc<Mutex<Option<Vec<Script>>>>> = OnceLock::new();
+
 mod inputs;
+pub(crate) mod scripts;
+use scripts::ScriptKind;
 pub(crate) mod publish;
 use publish::Addition;
 #[cfg(test)]
@@ -34,10 +40,13 @@ pub(crate) struct RecipeFiles {
     root: Arc<OnceLock<Result<PathBuf, String>>>,
     live: Arc<Mutex<Published>>,
     startup: Arc<OnceLock<Result<crate::recipes::Globals, String>>>,
+    pending_startup: Arc<Mutex<Option<Vec<Script>>>>,
     providers: Active,
     item_ids: Option<Arc<[String]>>,
     block_ids: Option<Arc<[String]>>,
     loaded: Arc<OnceLock<std::collections::HashSet<String>>>,
+    dispatch_order: Arc<OnceLock<Vec<String>>>,
+    physical_client: Arc<OnceLock<bool>>,
     log: Arc<OnceLock<crate::recipe_log::RecipeLog>>,
 }
 
@@ -66,7 +75,7 @@ impl RecipeFiles {
     pub(crate) fn client_removals(&self) -> Result<crate::viewer::Removals, String> {
         let root = self.root.get().ok_or("missing instance")?.as_ref().map_err(String::clone)?;
         let mut scripts = Vec::new();
-        for file in read_scripts(root, self.loaded.get(), "client_scripts", true)? {
+        for file in read_scripts(root, self.loaded.get(), ScriptKind::Client, true)? {
             if let Some(file) = inputs::client_viewer(file)? { scripts.push(file); }
         }
         // Only projected viewer callbacks, with no server providers or publication.
@@ -75,24 +84,50 @@ impl RecipeFiles {
         Ok(crate::viewer::Removals::from_snapshot(&view.snapshot))
     }
 
-    pub(crate) fn register(&self, ctx: &RegistrationContext) -> item_modification::Changes {
-        // NeoForge exposes the base game through Platform.isLoaded as well.
-        let loaded = self.loaded.get_or_init(|| ctx.mods().ids().map(str::to_owned)
-            .chain(std::iter::once("minecraft".to_owned())).collect());
+    pub(crate) fn register(&self, ctx: &RegistrationContext) {
+        self.dispatch_order.get_or_init(|| ctx.mods().ids().map(str::to_owned).collect());
+        let loaded = self.loaded.get_or_init(|| scripts::loaded_mods(ctx));
+        let client = *self.physical_client.get_or_init(|| ctx.dist() == mod_api::Dist::Client);
         let files = self.root.get_or_init(|| instance(ctx)).as_ref().map_err(String::clone)
-            .and_then(|root| startup_scripts(root, loaded, ctx.dist() == mod_api::Dist::Client));
+            .and_then(|root| startup_scripts(root, loaded, client));
         let files = match files {
             Ok(files) => files,
             Err(reason) => {
                 ctx.refuse(&reason);
-                return Default::default();
+                return;
             }
         };
         if let Err(reason) = crate::FLUIDS.get_or_init(|| startup_fluids(&files)) {
             ctx.refuse(reason);
+            return;
         }
+        crate::block_content::collect(files.iter().map(|f| (f.location.as_str(), f.source.as_str())));
+        *self.pending_startup.lock().unwrap() = Some(files);
+        ITEM_INPUT.get_or_init(|| self.pending_startup.clone());
+    }
+
+    pub(crate) fn item_rows(ctx: &RegistrationContext) -> &'static [crate::StartupItem] {
+        let Some(input) = ITEM_INPUT.get() else { return &[] };
+        crate::ITEMS.get_or_init(|| {
+            let files = input.lock().unwrap();
+            let rows = startup_items(files.as_deref().unwrap_or_default(), |msg| eprintln!("[KubeJS] {msg}"));
+            for row in &rows {
+                if row.owned_by("kubejs", ctx.mods().get("kubejs").into_iter().flat_map(|m| m.namespaces())) {
+                    continue;
+                }
+                let owner = ctx.mods().iter().find(|m| row.owned_by(m.id(), m.namespaces()));
+                eprintln!("[KubeJS] {}:{}: {} requires owner publication ({})",
+                    row.location, row.line, row.id, owner.map_or("namespace not loaded", |m| m.id()));
+            }
+            rows
+        })
+    }
+
+    pub(crate) fn finish_startup(&self) -> item_modification::Changes {
+        let Some(files) = self.pending_startup.lock().unwrap().take() else { return Default::default() };
+        let loaded = self.loaded.get().expect("startup files require a loaded mod inventory");
         let (globals, changes) = compile_startup(&files, loaded, |msg| eprintln!("[KubeJS] {msg}"));
-        if ctx.dist() == mod_api::Dist::Client {
+        if self.physical_client.get() == Some(&true) {
             if let Some(Ok(root)) = self.root.get() {
                 NAME_LANG.get_or_init(|| (root.clone(), changes.name_keys()));
             }
@@ -148,7 +183,11 @@ impl RecipeFiles {
 
     fn stage(&self, ctx: &ServerReloadContext) -> Result<Box<dyn ReloadApply>, String> {
         let root = self.root.get().ok_or("instance_dir:1: missing KubeJS registration")?;
-        let scripts = collect(root.as_ref().map_err(String::clone)?, self.loaded.get())?;
+        let client = self.physical_client.get().copied().unwrap_or(false);
+        let order = self.dispatch_order.get().ok_or("missing KubeJS mod dispatch order")?;
+        let routes = crate::server_events::routes(self.loaded.get(), order);
+        let files = read_scripts(root.as_ref().map_err(String::clone)?, self.loaded.get(), ScriptKind::Server, client)?;
+        let scripts = inputs::select_with_routes(files, &routes)?;
         let globals = self.startup.get().ok_or("missing KubeJS startup globals")?.clone()?;
         let mut table = self.providers.table(Some(ctx))?;
         table.loaded = self.loaded.get();
@@ -156,7 +195,7 @@ impl RecipeFiles {
         table.match_json = crate::properties::read_bool(
             &root.as_ref().map_err(String::clone)?.join("kubejs/config/common.json"), "match_json_recipes", true,
         )?;
-        let next = compile_with_inventories(scripts, table, globals, self.block_ids.as_deref())?;
+        let next = compile_with_routes(scripts, table, globals, self.block_ids.as_deref(), &routes)?;
         Ok(self.publication(next))
     }
 
@@ -230,6 +269,12 @@ static NAME_LANG: OnceLock<(PathBuf, std::collections::HashSet<String>)> = OnceL
 // Language keys need not start with the asset namespace. Read installed files
 // on each overlay load, preserving unrelated entries in the underlying pack.
 pub fn item_name_languages(mut base: impl FnMut(&str) -> Option<Vec<u8>>) -> io::Result<Files> {
+    let mut files = modified_item_languages(&mut base)?;
+    crate::block_content::add_languages(&mut files, base)?;
+    Ok(files)
+}
+
+fn modified_item_languages(mut base: impl FnMut(&str) -> Option<Vec<u8>>) -> io::Result<Files> {
     use mod_api::serde_json::{self, Map, Value};
     let Some((root, keys)) = NAME_LANG.get().filter(|(_, keys)| !keys.is_empty()) else {
         return Ok(Vec::new());
@@ -274,9 +319,18 @@ pub fn item_name_languages(mut base: impl FnMut(&str) -> Option<Vec<u8>>) -> io:
 fn startup_scripts(root: &Path, loaded: &std::collections::HashSet<String>, client: bool)
     -> Result<Vec<Script>, String>
 {
-    let mut files = read_scripts(root, Some(loaded), "startup_scripts", client)?;
+    let mut files = read_scripts(root, Some(loaded), ScriptKind::Startup, client)?;
     sort_scripts(&mut files);
     Ok(files)
+}
+
+#[test]
+fn supplied_startup_blocks_to_owner() {
+    let Some(owner) = std::env::var_os("KJS_BLOCK_OWNER_FIXTURE") else { return };
+    let root = PathBuf::from(std::env::var_os("KJS_PACK_ROOT").unwrap());
+    let scripts = startup_scripts(&root, &Default::default(), false).unwrap();
+    crate::block_content::supplied_owner(
+        scripts.iter().map(|f| (f.location.as_str(), f.source.as_str())), owner.into());
 }
 
 // One ordered pass over the selected sources. Neither callbacks nor reloads
@@ -322,9 +376,12 @@ fn compile_startup(files: &[Script], loaded: &std::collections::HashSet<String>,
     (failure.map_or(Ok(globals), Err), changes)
 }
 
-#[cfg(test)]
-fn startup_globals(root: &Path, loaded: &std::collections::HashSet<String>) -> Result<Globals, String> {
-    compile_startup(&startup_scripts(root, loaded, false)?, loaded, |_| {}).0
+fn startup_items(files: &[Script], mut report: impl FnMut(String)) -> Vec<crate::StartupItem> {
+    let mut registry = crate::recipes::startup_items::Registry::startup();
+    for file in files {
+        registry.collect(&file.location, &file.source, &mut report);
+    }
+    registry.into_items()
 }
 
 fn startup_fluids(files: &[Script]) -> Result<Vec<crate::recipes::startup_fluids::Fluid>, String> {
@@ -334,24 +391,44 @@ fn startup_fluids(files: &[Script]) -> Result<Vec<crate::recipes::startup_fluids
         .map_err(|e| format!("{}:{}: {}", file.location, e.line, e.message))
 }
 
+#[cfg(test)]
 fn collect(root: &Path, loaded: Option<&std::collections::HashSet<String>>) -> Result<Vec<Script>, String> {
-    inputs::select(read_scripts(root, loaded, "server_scripts", false)?, loaded)
+    inputs::select(read_scripts(root, loaded, ScriptKind::Server, false)?, loaded)
 }
 
-fn read_scripts(root: &Path, loaded: Option<&std::collections::HashSet<String>>, folder: &str, client: bool) -> Result<Vec<Script>, String> {
-    let mut dir = root.to_path_buf();
-    let mut parents = vec![open_checked(root, true).map_err(|e| at(root, e))?];
-    for part in ["kubejs", folder] {
-        dir.push(part);
-        match open_checked(&dir, true) {
-            Ok(handle) => parents.push(handle),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(at(&dir, e)),
-        }
-    }
+fn read_scripts(root: &Path, loaded: Option<&std::collections::HashSet<String>>, kind: ScriptKind, client: bool) -> Result<Vec<Script>, String> {
+    if kind == ScriptKind::Client && !client { return Ok(Vec::new()); }
+    let _root = open_checked(root, true).map_err(|e| at(root, e))?;
     let mut scripts = Vec::new();
-    let mode = inputs::pack_mode(root)?;
-    walk(&dir, "", 1, &mut scripts, &ScriptInput { loaded, mode: &mode, folder }, client)?;
+    let mut mode = None;
+    'packs: for (local, folder) in kind.folders(client) {
+        let mut parents = Vec::new();
+        let mut dir = root.to_path_buf();
+        let parts = local.then_some("local").into_iter().chain(["kubejs", folder]);
+        for part in parts {
+            dir.push(part);
+            match open_checked(&dir, true) {
+                Ok(handle) => parents.push(handle),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue 'packs,
+                Err(e) => return Err(at(&dir, e)),
+            }
+        }
+        // Both packs use the same instance config. Guard its parent even
+        // when only the dedicated server's local pack exists.
+        let mode = match &mut mode {
+            Some(value) => value,
+            None => {
+                let base = root.join("kubejs");
+                mode.insert(match open_checked(&base, true) {
+                    Ok(_guard) => inputs::pack_mode(root)?,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+                    Err(e) => return Err(at(&base, e)),
+                })
+            }
+        };
+        let input = ScriptInput { loaded, mode, folder };
+        walk(&dir, "", 1, &mut scripts, &input, client)?;
+    }
     Ok(scripts)
 }
 
@@ -467,13 +544,23 @@ fn compile_scripts(scripts: Vec<Script>, table: Table<'_>) -> Result<Published, 
     compile_with_startup(scripts, table, Default::default())
 }
 
+#[cfg(any(test, feature = "jei"))]
 fn compile_with_startup(scripts: Vec<Script>, table: Table<'_>,
     startup: crate::recipes::Globals) -> Result<Published, String> {
     compile_with_inventories(scripts, table, startup, None)
 }
 
-fn compile_with_inventories(mut scripts: Vec<Script>, mut table: Table<'_>,
-    mut startup: crate::recipes::Globals, block_ids: Option<&[String]>) -> Result<Published, String>
+#[cfg(any(test, feature = "jei"))]
+fn compile_with_inventories(scripts: Vec<Script>, table: Table<'_>,
+    startup: crate::recipes::Globals, block_ids: Option<&[String]>) -> Result<Published, String>
+{
+    let routes = crate::server_events::routes(table.loaded, &[]);
+    compile_with_routes(scripts, table, startup, block_ids, &routes)
+}
+
+fn compile_with_routes(mut scripts: Vec<Script>, mut table: Table<'_>,
+    mut startup: crate::recipes::Globals, block_ids: Option<&[String]>,
+    routes: &crate::server_events::Routes) -> Result<Published, String>
 {
     if let Some(loaded) = table.loaded { startup.set_loaded_mods(loaded); }
     sort_scripts(&mut scripts);
@@ -489,6 +576,8 @@ fn compile_with_inventories(mut scripts: Vec<Script>, mut table: Table<'_>,
     let mut successes = std::collections::HashSet::new();
     let mut entity_callbacks = Vec::new();
     let mut native_interactions = Vec::new();
+    let native = &routes.native;
+    let mut native_groups = crate::native_events::Groups::new();
     let mut expiries = Vec::new();
     let mut item_tags = Vec::new();
     let mut block_tags = Vec::new();
@@ -513,8 +602,14 @@ fn compile_with_inventories(mut scripts: Vec<Script>, mut table: Table<'_>,
                     }
                 }
                 if let Registration::ForkRandom { name } = &binding.registration {
+                    if let Some(next) = bindings.peek()
+                        && matches!(next.registration, Registration::Native { .. })
+                    {
+                        routes.bindings.require_native(&script.location, next.line)?;
+                        if next.uses_java { routes.bindings.require_java()?; }
+                    }
                     let handler = crate::native_events::bind(&script.location, script.priority,
-                        name, bindings.peek().copied(), &allocation.globals())
+                        name, bindings.peek().copied(), &allocation.globals().with_static_bindings(&routes.bindings))
                         .map_err(|e| format!("{}:{}: {e}", script.location, binding.line))?;
                     if let Some(handler) = handler {
                         bindings.next();
@@ -523,10 +618,13 @@ fn compile_with_inventories(mut scripts: Vec<Script>, mut table: Table<'_>,
                     }
                 }
                 if let Registration::Native { class, callback } = &binding.registration {
+                    routes.bindings.require_native(&script.location, binding.line)?;
+                    if binding.uses_java { routes.bindings.require_java()?; }
+                    if native.contains(class) { continue; }
                     if let Some(handler) = crate::native_events::bind_expiry(&script.location, script.priority,
                         class, callback).map_err(|e| format!("{}:{}: {e}", script.location, binding.line))?
                     {
-                        expiries.push(handler);
+                        expiries.push((binding.native_priority, handler));
                         continue;
                     }
                 }
@@ -546,17 +644,26 @@ fn compile_with_inventories(mut scripts: Vec<Script>, mut table: Table<'_>,
         }
     }
     let globals = allocation.globals();
+    let callback_globals = globals.with_static_bindings(&routes.bindings);
     let mut registry_events = crate::recipes::item_tags::RegistryEvents::new(globals.clone());
     let mut extensions = crate::server_events::Pending::default();
     for (path, file, listeners) in &callbacks {
         for listener in listeners {
-            let scope = listener.scope(&globals);
-            extensions.listener(&listener.event, &listener.callback, &scope, table.loaded, path, listener.line)?;
+            let scope = listener.scope(&callback_globals);
+            if let Some((class, priority)) = &listener.native_class {
+                native.bind(&mut native_groups, class, *priority, path, listener.line, &scope, &listener.callback)?;
+            } else {
+                extensions.listener(&listener.event, &listener.callback, &scope, routes, path, listener.line)?;
+            }
         }
         for binding in &file.bindings {
             use crate::recipes::listeners::Registration;
-            if let Registration::Extension { event, callback } = &binding.registration {
-                extensions.append(event, callback, &globals, table.loaded, path, binding.line)?;
+            if let Registration::Native { class, callback } = &binding.registration {
+                if native.contains(class) {
+                    native.bind(&mut native_groups, class, binding.native_priority, path, binding.line, &callback_globals, callback)?;
+                }
+            } else if let Registration::Extension { event, callback } = &binding.registration {
+                extensions.append(event, callback, &callback_globals, routes, path, binding.line)?;
             } else if let Registration::RemoveCategories(callback) = &binding.registration {
                 removed_categories.extend(crate::recipes::item_tags::categories(callback, &globals)
                     .map_err(|e| format!("{path}:{}: {}", e.line, e.message))?);
@@ -599,6 +706,12 @@ fn compile_with_inventories(mut scripts: Vec<Script>, mut table: Table<'_>,
             let addition = match edit {
                 Edit::Remove { line, original_ids, metadata } => {
                     if let Some(value) = metadata {
+                        if value.get("output").is_some() {
+                            let (kind, items) = table.output_filter(&value)
+                                .map_err(|e| format!("{path}:{line}: {e}"))?;
+                            replacements.push(crate::recipe_providers::Mutation::RemoveOutput(kind, items));
+                            continue;
+                        }
                         let filter = crate::recipes::filter::Filter::parse(&value, &())
                             .map_err(|e| format!("{path}:{line}: {e}"))?;
                         replacements.push(crate::recipe_providers::Mutation::Remove(filter));
@@ -610,12 +723,32 @@ fn compile_with_inventories(mut scripts: Vec<Script>, mut table: Table<'_>,
                     }
                     continue;
                 }
+                Edit::Merge { line, filter, patch } => {
+                    let filter = crate::recipes::filter::Filter::parse(&filter, &table)
+                        .map_err(|e| format!("{path}:{line}: {e}"))?;
+                    if let Some(ids) = table.item_ids {
+                        if filter.any_component(|_, items| items.iter().any(|id| !id.starts_with('#') && !ids.contains(id))) {
+                            return Err(format!("{path}:{line}: unknown item in merge filter"));
+                        }
+                    }
+                    replacements.push(crate::recipe_providers::Mutation::Merge { line, filter, patch });
+                    continue;
+                }
                 Edit::ReplaceInput(rule) => {
                     use crate::recipe_providers::Mutation;
                     if let Some(Mutation::Replace(rules)) = replacements.last_mut() {
                         rules.push(rule);
                     } else {
                         replacements.push(Mutation::Replace(vec![rule]));
+                    }
+                    continue;
+                }
+                Edit::ReplaceOutput(rule) => {
+                    use crate::recipe_providers::Mutation;
+                    if let Some(Mutation::ReplaceOutput(rules)) = replacements.last_mut() {
+                        rules.push(rule);
+                    } else {
+                        replacements.push(Mutation::ReplaceOutput(vec![rule]));
                     }
                     continue;
                 }
@@ -646,9 +779,14 @@ fn compile_with_inventories(mut scripts: Vec<Script>, mut table: Table<'_>,
     for (id, json) in table.rows {
         originals.push((format!("recipe/{id}"), json.to_string().into_bytes()));
     }
+    // Compile and fork RNGs in script order. Only delivery uses bus priority.
+    // Stable sorting preserves registration order within each wrapper.
+    native_interactions.sort_by_key(|handler| handler.priority);
+    expiries.sort_by_key(|(priority, _)| *priority);
+    let expiries = expiries.into_iter().map(|(_, callback)| callback).collect();
     Ok(Published { originals, added, queue, snapshot: crate::level_calls::Snapshot {
         globals: allocation.into_globals(), events, callbacks: listeners, successes, entity_callbacks: entity_callbacks.into(),
-        native_interactions: native_interactions.into(), expiries: expiries.into(),
+        native_groups, native_interactions: native_interactions.into(), expiries,
         item_tags: item_tags.into(), block_tags: block_tags.into(), fluid_tags: fluid_tags.into(),
         registry_events: Arc::new(registry_events),
         removed_categories: Arc::new(removed_categories), removed_item_entries: removed_item_entries.into(), output_plan,
@@ -656,10 +794,16 @@ fn compile_with_inventories(mut scripts: Vec<Script>, mut table: Table<'_>,
 }
 
 fn sort_scripts(scripts: &mut [Script]) {
+    scripts.sort_by(script_order);
+}
+
+fn script_order(a: &Script, b: &Script) -> std::cmp::Ordering {
     // Stable sort preserves discovery order when locationPath differs only in case.
-    scripts.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| {
+    // ScriptManager iterates packs in insertion order, sorting only inside each pack.
+    a.location.starts_with("local_").cmp(&b.location.starts_with("local_"))
+        .then_with(|| b.priority.cmp(&a.priority)).then_with(|| {
         a.location.chars().map(case_key).cmp(b.location.chars().map(case_key))
-    }));
+    })
 }
 
 fn walk(dir: &Path, prefix: &str, depth: u8, scripts: &mut Vec<Script>, input: &ScriptInput<'_>, client: bool) -> Result<(), String> {
@@ -699,6 +843,47 @@ mod startup_tests {
     use super::*;
     use mod_api::serde_json::{Map, json};
     use std::collections::HashSet;
+
+    #[test]
+    fn startup_items_duplicate_aborts_only_the_current_listener() {
+        let mut files = [
+            ("a.js", 0, r#"const ids = ['before','kubejs:same','unreachable']
+StartupEvents.registry('item', e => {
+    ids.forEach(id => e.create(id).maxStackSize(7))
+    e.create('also_unreachable')
+})
+StartupEvents.registry('item', e => e.create('next'))"#),
+            ("z.js", 10, "StartupEvents.registry('item', e => e.create('same').maxStackSize(3))"),
+            ("b.js", 0, "StartupEvents.registry('item', e => e.create('later'))"),
+            ("c.js", -1, "StartupEvents.registry('item', e => e.create('last'))"),
+        ].map(|(location, priority, source)| Script {
+            location: location.into(), priority, source: source.into(), ..Default::default()
+        });
+        sort_scripts(&mut files);
+        let mut errors = Vec::new();
+        let rows = startup_items(&files, |msg| errors.push(msg));
+        assert_eq!(errors, ["a.js:3: duplicate kubejs:same (first at z.js:1), item registry listener aborted"]);
+        assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["kubejs:same", "kubejs:before", "kubejs:next", "kubejs:later", "kubejs:last"]);
+        assert_eq!(rows[0].declaration().unwrap().max_stack_size, Some(3));
+        assert_eq!(rows[1].declaration().unwrap().max_stack_size, Some(7));
+    }
+
+    #[test]
+    fn startup_items_duplicate_precedes_setters_and_preserves_first_location() {
+        let file = Script {
+            location: "items.js".into(),
+            source: "StartupEvents.registry('item', e=>{e.create('a');e.create('a').unknown();e.create('b')})\n\
+                     StartupEvents.registry('item', e=>e.create('a'))\n\
+                     StartupEvents.registry('item', e=>e.create('c'))".into(),
+            ..Default::default()
+        };
+        let mut errors = Vec::new();
+        let rows = startup_items(&[file], |msg| errors.push(msg));
+        assert_eq!(errors.len(), 2);
+        assert!(errors.iter().all(|e| e.contains("duplicate kubejs:a (first at items.js:1)")));
+        assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["kubejs:a", "kubejs:c"]);
+    }
 
     #[test]
     fn selected_startup_sources_feed_globals_fluids_and_items() {
@@ -1444,7 +1629,7 @@ fn typed_listeners_follow_script_order_and_reload_ownership() {
     let files = ["typed_b.js", "typed_a.js"];
     let batch = compile(&files, true).unwrap().snapshot;
     let order = batch.callbacks.iter().map(|(listener, program)| {
-        assert!(std::ptr::eq(*listener, &LISTENER));
+        assert!(matches!(listener, crate::server_events::Compiler::Plain(l) if std::ptr::eq(*l, &LISTENER)));
         program.downcast_ref::<String>().unwrap().as_str()
     }).collect::<Vec<_>>();
     assert_eq!(order, ["server_scripts:typed_a.js", "server_scripts:typed_b.js"]);
@@ -1762,6 +1947,35 @@ fn nested_tag_removal_visits_unbound_layers_in_callback_order() {
 }
 
 #[test]
+fn smithing_custom_and_edited_original_publish_station_inputs() {
+    use mod_api::serde_json::{from_slice, json, Value};
+    let source = r#"ServerEvents.recipes(e => {
+        e.custom({type:"minecraft:smithing_transform",template:{item:"t:plate"},
+            base:{item:"t:base"},addition:{item:"t:extra"},
+            result:{id:"t:out",components:{"t:data":{item:"t:keep"}}}}).id("t:added")
+        e.replaceInput({type:"minecraft:smithing_transform"}, "t:base", "t:new")
+    })"#;
+    let hit = compile_scripts(vec![script("smith.js", source.into()).unwrap().unwrap()],
+        Active::default().table(None).unwrap()).unwrap();
+    let added: Value = from_slice(&hit.added.iter().find(|(k,_)| k == "recipe/t:added").unwrap().1).unwrap();
+    assert_eq!(added["template"], "t:plate");
+    assert_eq!(added["base"], "t:base");
+    assert_eq!(added["addition"], "t:extra");
+    assert_eq!(added["result"], json!({"id":"t:out","components":{"t:data":{"item":"t:keep"}}}));
+    let rows = [("t:original".into(), json!({"type":"minecraft:smithing_transform",
+        "template":{"item":"t:plate"},"base":{"item":"t:base"},"addition":{"tag":"t:ores"},
+        "result":{"id":"t:out"}}))];
+    let mut layers = Vec::new();
+    hit.snapshot.output_plan.unwrap().apply_to_layers(rows, Some(&Default::default()),
+        |_| true, |_| {}, &mut layers, |_,_| Ok(())).unwrap();
+    let layer = &layers.iter().find(|(k,_)| k == "recipe/t:original").unwrap().1;
+    let edited: Value = from_slice(layer.last().unwrap()).unwrap();
+    assert_eq!(edited["template"], "t:plate");
+    assert_eq!(edited["base"], "t:new");
+    assert_eq!(edited["addition"], "#t:ores");
+}
+
+#[test]
 fn replace_input_uses_winning_originals_only() {
     use mod_api::serde_json::{json, Value};
     let source = r##"ServerEvents.recipes(e => {
@@ -1790,6 +2004,155 @@ fn replace_input_uses_winning_originals_only() {
     assert_eq!(value("recipe/a:water")["ingredients"], json!(["#c:buckets/water","a:other"]));
     assert_eq!(value("recipe/minecraft:lava")["key"]["X"], "#c:buckets/lava");
     assert!(!layers.iter().any(|(k,_)| k == "recipe/a:reuse" || k == "recipe/a:old"));
+}
+
+#[test]
+fn merge_filters_follow_live_roles_and_ids_in_script_order() {
+    use mod_api::serde_json::{from_slice, json, Value};
+    let compile = |source: &str| compile_scripts(vec![script("filters.js", source.into()).unwrap().unwrap()],
+        Active::default().table(None).unwrap()).unwrap().snapshot.output_plan.unwrap();
+    let plan = compile(r##"ServerEvents.recipes(e => {
+        e.custom({type:'minecraft:smelting',ingredient:'t:ore',result:{id:'t:bar'}}).id('t:added')
+        e.remove({id:'t:removed'})
+        e.forEachRecipe({type:'smelting',mod:'t',input:'#t:ores',output:['t:bar','t:alt']}, r => {
+            r.merge({group:'ready',ingredient:'t:dust',result:{id:'t:new'}})
+        })
+        e.findRecipes({input:'t:dust'}).forEach(r => { r.id(r.getId()+'_moved') })
+        e.forEachRecipe('t:one', r => { r.merge({experience:2}) })
+        e.findRecipes({id:'t:one_moved',type:'smelting',group:'ready',
+            or:[{input:'t:dust'},{mod:'other'}],not:{output:'t:bar'},output:'#t:products'
+        }).forEach(r => { r.merge({cookingtime:50}) })
+        e.forEachRecipe({group:'ready',input:'t:ore'}, r => { r.merge({stale:true}) })
+    })"##);
+    let base = json!({"type":"minecraft:smelting","ingredient":"t:ore","result":{"id":"t:bar"}});
+    let rows = [("t:one".into(),base.clone()), ("t:removed".into(),base.clone()),
+        ("t:added".into(),base.clone()), ("other:one".into(),base),
+        ("t:reverse".into(),json!({"type":"minecraft:smelting","ingredient":"t:bar","result":{"id":"t:ore"}}))];
+    let tags = [("t:ores".into(),["t:ore".to_owned()].into()),
+        ("t:products".into(),["t:new".to_owned()].into())].into();
+    let mut layers = Vec::new();
+    plan.apply_to_layers(rows, Some(&tags), |_| true, |_| {}, &mut layers, |_,_| Ok(())).unwrap();
+    assert_eq!(layers.len(), 2);
+    let read = |key: &str| -> Value {
+        from_slice(layers.iter().find(|(k,_)| k == key).unwrap().1.last().unwrap()).unwrap()
+    };
+    let one = read("recipe/t:one_moved");
+    assert_eq!(one["experience"], 2);
+    assert_eq!(one["cookingtime"], 50);
+    assert_eq!(one["ingredient"], "t:dust");
+    assert!(one.get("stale").is_none());
+    assert_eq!(read("recipe_filter/kubejs:removed_originals")["filters"],
+        json!([{"id":"t:one","remove":true},{"id":"t:removed","remove":true}]));
+
+    let nested = compile(r##"ServerEvents.recipes(e=>{
+        e.forEachRecipe({not:{or:[{output:'#t:products'},{mod:'skip'}]}}, r=>{r.merge({time:10})})
+    })"##);
+    assert!(nested.needs_item_tags() && nested.resolve([]).is_err());
+    let unknown = compile("ServerEvents.recipes(e=>{e.forEachRecipe({output:'a:b'},r=>{r.merge({time:1})})})");
+    let error = unknown.resolve([("t:x".into(),json!({"type":"t:unknown","result":{"id":"a:b"}}))]).unwrap_err();
+    assert!(error.contains("missing schema or getResultItem") && error.contains("t:x"));
+}
+
+#[test]
+fn merge_only_does_not_require_tags_or_guess_unknown_output_roles() {
+    use mod_api::serde_json::{from_slice, json, Value};
+    let compile = |after: &str| {
+        let source = format!("ServerEvents.recipes(e=>{{e.forEachRecipe('t:one', r=>{{r.merge({{time:20}})}});{after}}})");
+        compile_scripts(vec![script("recipes/time.js", source).unwrap().unwrap()],
+            Active::default().table(None).unwrap()).unwrap().snapshot.output_plan.unwrap()
+    };
+    let rows = || ["t:one", "t:two"].map(|id| (id.into(), json!({"type":"t:machine","time":10})));
+    let plan = compile("");
+    assert!(plan.has_replacements() && !plan.needs_item_tags());
+    let files = plan.resolve(rows()).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].0, "recipe/t:one");
+    assert_eq!(from_slice::<Value>(&files[0].1).unwrap()["time"], 20);
+    let plan = compile("e.remove({output:'t:product'})");
+    assert!(plan.resolve(rows()).unwrap_err().contains("missing schema or getResultItem"));
+}
+
+#[test]
+fn merge_reloads_json_in_order_and_only_publishes_surviving_originals() {
+    use mod_api::serde_json::{from_slice, json, Value};
+    let source = r#"ServerEvents.recipes(e => {
+        e.custom({type:'minecraft:smelting',ingredient:'t:ore',result:{id:'t:bar'}}).id('t:added')
+        e.replaceInput('t:one', 't:ore', 't:early')
+        e.replaceOutput({type:'smelting'}, 't:bar', 't:early')
+        e.forEachRecipe({type:'smelting'}, r => { r.merge({group:'first',experience:2}) })
+        e.findRecipes('t:one').forEach(r => { r.merge({result:{id:'t:new'}}) })
+        e.forEachRecipe({id:'t:two',type:'smelting'}, r => { r.merge({result:{id:'t:remove'}}) })
+        e.remove({type:'minecraft:smelting',output:'t:remove'})
+        e.replaceInput('t:one', 't:ore', 't:late')
+        e.replaceOutput('t:one', 't:new', 't:final')
+        e.findRecipes({input:'t:late'}).forEach(r => { r.id(r.getId() + '_moved') })
+        e.forEachRecipe('t:three', r => { r.merge({experience:3}) })
+    })"#;
+    let hit = compile_scripts(vec![script("recipes/merge.js", source.into()).unwrap().unwrap()],
+        Active::default().table(None).unwrap()).unwrap();
+    let plan = hit.snapshot.output_plan.unwrap();
+    let base = json!({"type":"minecraft:smelting","ingredient":"t:ore","result":{"id":"t:bar","count":3}});
+    let rows = ["t:one","t:two","t:three","t:added"].map(|id| (id.into(), base.clone()));
+    let mut layers = Vec::new();
+    plan.apply_to_layers(rows, Some(&Default::default()), |_| true, |_| {}, &mut layers, |_,_| Ok(())).unwrap();
+    let read = |key: &str| -> Value {
+        from_slice(layers.iter().find(|(k,_)| k == key).unwrap().1.last().unwrap()).unwrap()
+    };
+    assert_eq!(layers.len(), 3);
+    let one = read("recipe/t:one_moved");
+    assert_eq!(one["group"], "first");
+    assert_eq!(one["ingredient"], "t:late");
+    assert_eq!(one["result"], json!({"id":"t:final"}));
+    let three = read("recipe/t:three");
+    assert_eq!(three["experience"], 3);
+    assert_eq!(three["result"], base["result"]);
+    assert_eq!(read("recipe_filter/kubejs:removed_originals")["filters"],
+        json!([{"id":"t:one","remove":true},{"id":"t:two","remove":true}]));
+}
+
+#[test]
+fn replace_output_uses_current_original_stack_and_later_filters() {
+    use mod_api::serde_json::{from_slice, json, Value};
+    let first = r##"ServerEvents.recipes(e => {
+        e.custom({type:"minecraft:smelting",ingredient:"t:ore",result:{id:"t:raw"}}).id("t:reuse")
+        e.replaceOutput({type:"smelting"}, "#t:raw", "t:middle")
+        e.replaceOutput("t:one", "t:middle", "t:final")
+        e.replaceOutput("t:same", "t:final", "t:final")
+        e.replaceOutput("t:unknown", "t:raw", "t:final")
+    })"##;
+    let second = r#"ServerEvents.recipes(e => {
+        e.remove({type:"minecraft:smelting",output:["t:raw","t:middle"]})
+        e.replaceInput("t:one", "t:ore", "t:other")
+        e.findRecipes({input:'t:other'}).forEach(r => { r.id(r.getId() + '_moved') })
+    })"#;
+    let hit = compile_scripts(vec![
+        script("recipes/a.js", first.into()).unwrap().unwrap(),
+        script("recipes/b.js", second.into()).unwrap().unwrap(),
+    ], Active::default().table(None).unwrap()).unwrap();
+    let plan = hit.snapshot.output_plan.unwrap();
+    let base = json!({"type":"minecraft:smelting","ingredient":"t:ore","experience":2,
+        "result":{"id":"t:raw","count":3,"components":{"minecraft:damage":1}}});
+    let mut same = base.clone();
+    same["result"]["id"] = json!("t:final");
+    let rows = [("t:one".into(), base.clone()), ("t:two".into(), base.clone()),
+        ("t:reuse".into(), base), ("t:same".into(), same),
+        ("t:unknown".into(), json!({"type":"minecraft:smithing_trim","template":"t:a","base":"t:b","addition":"t:c","result":{"id":"t:raw"}}))];
+    let tags = [("t:raw".to_owned(), ["t:raw".to_owned()].into())].into();
+    let mut layers = Vec::new();
+    plan.apply_to_layers(rows, Some(&tags), |_| true, |_| {}, &mut layers, |_,_| Ok(())).unwrap();
+    let read = |key: &str| -> Value {
+        from_slice(layers.iter().find(|(k,_)| k == key).unwrap().1.last().unwrap()).unwrap()
+    };
+    assert_eq!(layers.len(), 3);
+    let one = read("recipe/t:one_moved");
+    assert_eq!(one["result"], json!({"id":"t:final","count":3}));
+    assert_eq!(one["ingredient"], "t:other");
+    assert_eq!(one["experience"], 2);
+    let same = read("recipe/t:same");
+    assert_eq!(same["result"], one["result"]);
+    assert_eq!(same["ingredient"], "t:ore");
+    assert_eq!(read("recipe_filter/kubejs:removed_originals")["filters"],
+        json!([{"id":"t:one","remove":true},{"id":"t:two","remove":true}]));
 }
 
 #[test]

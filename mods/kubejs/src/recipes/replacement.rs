@@ -1,4 +1,4 @@
-use super::{InputReplacement, filter::resource};
+use super::{InputReplacement, OutputReplacement, filter::resource};
 use mod_api::serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -9,6 +9,28 @@ const SHAPELESS: &str = "minecraft:crafting_shapeless";
 // build.381 data/*/kubejs/recipe_schema: only ingredient components with
 // role=input. Never infer a serializer's schema from its JSON field names.
 enum Inputs { Pattern, List, Single, Smithing }
+
+pub(super) const SMITHING_INPUTS: [&str; 3] = ["template", "base", "addition"];
+
+// KubeJS 381 uses these three INPUT keys in order. The 1.21.1 codec
+// requires each key and can encode Ingredient.EMPTY as []. In the resolved
+// Horizon 26.3 station data only omission denotes an empty transform slot.
+// Check the shape before short-circuiting a query or mutating any slot.
+fn validate_smithing(kind: &str, recipe: &Value) -> Result<(), String> {
+    let valid = |value: &Value| {
+        value.get("type").and_then(Value::as_str).is_some()
+            || entry_id(value).is_some_and(|id| id != "minecraft:air")
+    };
+    for name in SMITHING_INPUTS {
+        match recipe.get(name) {
+            None if kind == "minecraft:smithing_transform" && name != "base" => {}
+            Some(Value::Array(entries)) if !entries.is_empty() && entries.iter().all(valid) => {}
+            Some(value) if valid(value) => {}
+            _ => return Err(format!("invalid {kind} input field {name}")),
+        }
+    }
+    Ok(())
+}
 
 fn inputs(kind: &str) -> Result<Inputs, String> {
     match kind {
@@ -21,44 +43,97 @@ fn inputs(kind: &str) -> Result<Inputs, String> {
     }
 }
 
-fn literal(text: &str) -> Result<String, String> {
+fn literal_for(op: &str, text: &str) -> Result<String, String> {
     if text.starts_with('/') {
-        return Err(format!("unsupported replaceInput pattern {text:?}"));
+        return Err(format!("unsupported {op} pattern {text:?}"));
     }
     resource(text)
 }
 
-fn ingredient(text: &str) -> Result<String, String> {
+fn literal(text: &str) -> Result<String, String> {
+    literal_for("replaceInput", text)
+}
+
+pub(crate) fn ingredient_for(op: &str, text: &str) -> Result<String, String> {
     match text.strip_prefix('#') {
-        Some(tag) => Ok(format!("#{}", literal(tag)?)),
-        None => literal(text),
+        Some(tag) => Ok(format!("#{}", literal_for(op, tag)?)),
+        None => literal_for(op, text),
     }
+}
+
+fn ingredient(text: &str) -> Result<String, String> {
+    ingredient_for("replaceInput", text)
+}
+
+fn parse_selector(op: &str, selector: &Value) -> Result<(Option<String>, Option<String>), String> {
+    // RecipeFilter.wrap treats a bare string as an ID, except for its
+    // two constant filters and regular expressions.
+    if let Some(id) = selector.as_str() {
+        if matches!(id, "*" | "-") {
+            return Err(format!("unsupported constant {op} filter"));
+        }
+        return Ok((None, Some(literal_for(op, id)?)));
+    }
+    let fields = selector.as_object().filter(|obj| !obj.is_empty()
+        && obj.keys().all(|key| matches!(key.as_str(), "type" | "id")))
+        .ok_or_else(|| format!("{op} requires a type or id filter"))?;
+    let field = |name: &str| fields.get(name).map(|v| {
+        literal_for(op, v.as_str().ok_or_else(|| format!("expected literal {op} filter"))?)
+    }).transpose();
+    Ok((field("type")?, field("id")?))
 }
 
 impl InputReplacement {
     pub(super) fn parse(selector: &Value, from: &str, to: &str) -> Result<Self, String> {
-        // RecipeFilter.wrap treats a bare string as an ID, except for its
-        // two constant filters and regular expressions.
-        if let Some(id) = selector.as_str() {
-            if matches!(id, "*" | "-") {
-                return Err("unsupported constant replaceInput filter".into());
-            }
-            return Ok(Self {
-                kind: None, id: Some(literal(id)?), from: ingredient(from)?, to: ingredient(to)?,
-            });
+        let (kind, id) = parse_selector("replaceInput", selector)?;
+        if let Some(kind) = &kind && let Err(error) = inputs(kind)
+            && !crate::recipe_providers::Active::registered_serializer(kind) {
+            return Err(error);
         }
-        let fields = selector.as_object().filter(|obj| !obj.is_empty()
-            && obj.keys().all(|key| matches!(key.as_str(), "type" | "id")))
-            .ok_or("replaceInput requires a type or id filter")?;
-        let field = |name: &str| fields.get(name).map(|v| {
-            literal(v.as_str().ok_or("expected literal replaceInput filter")?)
-        }).transpose();
-        let kind = field("type")?;
-        if let Some(kind) = &kind { inputs(kind)?; }
-        Ok(Self { kind, id: field("id")?, from: ingredient(from)?, to: ingredient(to)? })
+        Ok(Self { kind, id, from: ingredient(from)?, to: ingredient(to)? })
     }
 
-    fn selects(&self, id: &str, kind: &str) -> bool {
+    /// Apply one script rule to an original with an explicit provider.
+    /// The caller owns row selection, tag resolution and publication order.
+    pub fn apply_to_schema(&self, id: &str, recipe: &mut Value, schema: &dyn super::SchemaProvider,
+        tags: &Tags, custom: CustomIngredientLookup<'_>) -> Result<bool, String> {
+        let kind = recipe["type"].as_str().ok_or("missing recipe type")?;
+        if !self.selects(id, kind) || schema.raw_json_id(kind) { return Ok(false); }
+        let mut changed = false;
+        schema.visit_item_inputs(recipe, &mut |slot| {
+            // IngredientKJS and SizedIngredientKJS return the original on equality.
+            if entry_id(slot).as_ref() != Some(&self.to)
+                && matches_slot_with(slot, &self.from, tags, custom)? {
+                *slot = Value::String(self.to.clone());
+                changed = true;
+            }
+            Ok(())
+        })?;
+        Ok(changed)
+    }
+
+    pub(crate) fn selects(&self, id: &str, kind: &str) -> bool {
+        self.id.as_deref().is_none_or(|v| v == id)
+            && self.kind.as_deref().is_none_or(|v| v == kind)
+    }
+}
+
+impl OutputReplacement {
+    pub(super) fn parse(selector: &Value, from: &str, to: &str) -> Result<Self, String> {
+        let (kind, id) = parse_selector("replaceOutput", selector)?;
+        let to = literal_for("replaceOutput", to)?;
+        if to == "minecraft:air" {
+            return Err("replaceOutput requires a nonempty item stack".into());
+        }
+        Ok(Self {
+            kind,
+            id,
+            from: ingredient_for("replaceOutput", from)?,
+            to,
+        })
+    }
+
+    pub(crate) fn selects(&self, id: &str, kind: &str) -> bool {
         self.id.as_deref().is_none_or(|v| v == id)
             && self.kind.as_deref().is_none_or(|v| v == kind)
     }
@@ -78,9 +153,50 @@ fn entry_id(entry: &Value) -> Option<String> {
     }
 }
 
+// Check changed components of known schemas at each merge boundary. Metadata
+// outside a schema is plain JSON, not an ingredient or stack by resemblance.
+pub(crate) fn check_merge_step(recipe: &Value, patch: &Value) -> Result<(), String> {
+    let kind = recipe["type"].as_str().ok_or("missing recipe type")?;
+    let Ok(schema) = inputs(kind) else { return Ok(()) };
+    if let Some(stack) = patch.get("result").filter(|_| output_stack(kind)) {
+        let id = stack.as_str().or_else(|| stack["id"].as_str()).ok_or("invalid item result")?;
+        // 1.21.1 decodes count with intRange(1, 99).fieldOf("count").orElse(1).
+        // The separate STRICT_CODEC check depends on the item's actual stack limit.
+        if literal_for("merge", id)? == "minecraft:air"
+            || stack.get("components").is_some_and(|v| !v.is_object()) {
+            return Err("invalid item result".into());
+        }
+    }
+    fn slot(v: &Value) -> bool {
+        if let Some(items) = v.as_array() {
+            return !items.is_empty() && items.iter().all(slot);
+        }
+        entry_id(v).is_some() || v["type"].is_string()
+    }
+    let valid = match schema {
+        // build.381 cooking.json marks both experience and ticks (Codec.LONG)
+        // optional. KubeRecipe.deserialize logs optional read failures and continues.
+        Inputs::Single => patch.get("ingredient").is_none_or(slot),
+        Inputs::List => patch.get("ingredients").is_none_or(|v|
+            v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(slot))),
+        Inputs::Pattern => patch.get("key").is_none_or(|v|
+            v.as_object().is_some_and(|m| m.values().all(slot)))
+            && patch.get("pattern").is_none_or(|v|
+                v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string))),
+        Inputs::Smithing => {
+            if SMITHING_INPUTS.iter().any(|k| patch.get(*k).is_some()) {
+                validate_smithing(kind, recipe)?;
+            }
+            true
+        }
+    };
+    if !valid { return Err(format!("invalid {kind} input")); }
+    Ok(())
+}
+
 // IngredientKJS.matches(exact=false) tests every stack of the selector
 // against the slot. Equal tag names alone do not match an empty tag.
-fn intersects(a: &str, b: &str, tags: &Tags) -> bool {
+pub(crate) fn intersects(a: &str, b: &str, tags: &Tags) -> bool {
     match (a.strip_prefix('#'), b.strip_prefix('#')) {
         (None, None) => a == b,
         (Some(tag), None) => tags.get(tag).is_some_and(|set| set.contains(b)),
@@ -89,22 +205,109 @@ fn intersects(a: &str, b: &str, tags: &Tags) -> bool {
     }
 }
 
+pub(crate) type CustomIngredientLookup<'a> =
+    &'a dyn Fn(&str) -> Option<crate::recipe_providers::IngredientMatcher>;
+
+#[cfg(test)]
 pub(crate) fn matches_slot(slot: &Value, selector: &str, tags: &Tags) -> Result<bool, String> {
+    matches_slot_with(slot, selector, tags, &|_| None)
+}
+
+pub(crate) fn matches_slot_with(
+    slot: &Value,
+    selector: &str,
+    tags: &Tags,
+    custom: CustomIngredientLookup<'_>,
+) -> Result<bool, String> {
     if let Some(entries) = slot.as_array() {
         for entry in entries {
-            if matches_slot(entry, selector, tags)? { return Ok(true); }
+            if matches_slot_with(entry, selector, tags, custom)? { return Ok(true); }
         }
         return Ok(false);
+    }
+    if let Some(kind) = slot.get("type").and_then(Value::as_str) {
+        let canonical;
+        let kind = if kind.contains(':') { kind } else {
+            canonical = format!("minecraft:{kind}");
+            &canonical
+        };
+        match kind {
+            "neoforge:components" => {
+                let items = slot.get("items").ok_or_else(|| format!("missing neoforge:components items in {slot}"))?;
+                return matches_slot_with(items, selector, tags, custom);
+            }
+            "neoforge:compound" => {
+                let children = slot.get("children").and_then(Value::as_array)
+                    .ok_or_else(|| format!("missing neoforge:compound children in {slot}"))?;
+                for child in children {
+                    if matches_slot_with(child, selector, tags, custom)? { return Ok(true); }
+                }
+                return Ok(false);
+            }
+            "neoforge:difference" => {
+                let base = slot.get("base").ok_or_else(|| format!("missing neoforge:difference base in {slot}"))?;
+                let sub = slot.get("subtracted").ok_or_else(|| format!("missing neoforge:difference subtracted in {slot}"))?;
+                return match selector.strip_prefix('#') {
+                    None => Ok(matches_slot_with(base, selector, tags, custom)?
+                        && !matches_slot_with(sub, selector, tags, custom)?),
+                    Some(tag) => {
+                        for item in tags.get(tag).into_iter().flatten() {
+                            if matches_slot_with(base, item, tags, custom)?
+                                && !matches_slot_with(sub, item, tags, custom)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                };
+            }
+            "neoforge:intersection" => {
+                let children = slot.get("children").and_then(Value::as_array)
+                    .ok_or_else(|| format!("missing neoforge:intersection children in {slot}"))?;
+                if children.is_empty() { return Ok(false); }
+                let all_match = |item: &str| -> Result<bool, String> {
+                    for child in children {
+                        if !matches_slot_with(child, item, tags, custom)? { return Ok(false); }
+                    }
+                    Ok(true)
+                };
+                return match selector.strip_prefix('#') {
+                    None => all_match(selector),
+                    Some(tag) => {
+                        for item in tags.get(tag).into_iter().flatten() {
+                            if all_match(item)? { return Ok(true); }
+                        }
+                        Ok(false)
+                    }
+                };
+            }
+            _ => {
+                if let Some(matcher) = custom(kind) {
+                    return matcher(slot, selector, tags);
+                }
+            }
+        }
     }
     let key = entry_id(slot).ok_or_else(|| format!("unsupported input ingredient {slot}"))?;
     Ok(intersects(&key, selector, tags))
 }
 
+#[cfg(test)]
 pub(crate) fn matches_input(
     kind: &str,
     recipe: &Value,
     selector: &str,
     tags: &Tags,
+) -> Result<Option<bool>, String> {
+    matches_input_with(kind, recipe, selector, tags, &|_| None)
+}
+
+pub(crate) fn matches_input_with(
+    kind: &str,
+    recipe: &Value,
+    selector: &str,
+    tags: &Tags,
+    custom: CustomIngredientLookup<'_>,
 ) -> Result<Option<bool>, String> {
     // build.381 special.json has only category. Horizon also represents
     // special crafting as data and exposes brewing outside RecipeManager.
@@ -128,20 +331,70 @@ pub(crate) fn matches_input(
         Inputs::Pattern => {
             let keys = slot("key")?.as_object().ok_or_else(|| field("key"))?;
             for value in keys.values() {
-                if matches_slot(value, selector, tags)? { return Ok(Some(true)); }
+                if matches_slot_with(value, selector, tags, custom)? { return Ok(Some(true)); }
             }
         }
         Inputs::List => {
             let values = slot("ingredients")?;
             if !values.is_array() { return Err(field("ingredients")); }
-            return matches_slot(values, selector, tags).map(Some);
+            return matches_slot_with(values, selector, tags, custom).map(Some);
         }
-        Inputs::Single => return matches_slot(slot("ingredient")?, selector, tags).map(Some),
-        Inputs::Smithing => for name in ["template", "base", "addition"] {
-            if matches_slot(slot(name)?, selector, tags)? { return Ok(Some(true)); }
+        Inputs::Single => return matches_slot_with(slot("ingredient")?, selector, tags, custom).map(Some),
+        Inputs::Smithing => {
+            validate_smithing(kind, recipe)?;
+            for value in SMITHING_INPUTS.iter().filter_map(|name| recipe.get(*name)) {
+                if matches_slot_with(value, selector, tags, custom)? { return Ok(Some(true)); }
+            }
         },
     }
     Ok(Some(false))
+}
+
+// build.381 recipe_schema: only result is an OUTPUT ItemStack. Cooking
+// experience is also OUTPUT but is not Replaceable. Trim has no result key.
+pub(crate) fn output_stack(kind: &str) -> bool {
+    matches!(kind, SHAPED | SHAPELESS | "kubejs:shaped" | "kubejs:shapeless" |
+        "extendedcrafting:shaped_table" | "extendedcrafting:shapeless_table" |
+        "dankstorage:upgrade" | "minecraft:smithing_transform" | "minecraft:stonecutting" |
+        "minecraft:smelting" | "minecraft:blasting" | "minecraft:smoking" | "minecraft:campfire_cooking")
+}
+
+pub(crate) fn apply_output(
+    id: &str, recipe: &mut Value, rules: &[OutputReplacement], tags: &Tags,
+) -> Result<bool, String> {
+    let Some(kind) = recipe["type"].as_str() else { return Ok(false) };
+    let kind = resource(kind)?;
+    if !output_stack(&kind) { return Ok(false); }
+    let mut changed = false;
+    for rule in rules.iter().filter(|r| r.selects(id, &kind)) {
+        if let Some(stack) = recipe.get_mut("result") {
+            changed |= replace_output_stack(&kind, stack, rule, tags)?;
+        }
+    }
+    Ok(changed)
+}
+
+pub(crate) fn replace_output_stack(
+    kind: &str, stack: &mut Value, rule: &OutputReplacement, tags: &Tags,
+) -> Result<bool, String> {
+    if stack.is_null() || stack.as_object().is_some_and(|m| m.is_empty()) { return Ok(false); }
+    let item = stack.as_str().or_else(|| stack["id"].as_str())
+        .ok_or_else(|| format!("unsupported replaceOutput result for {kind}"))?;
+    let item = resource(item)?;
+    let count = stack.get("count").map(|v| v.as_i64().ok_or("invalid output count")).transpose()?;
+    if item == "minecraft:air" || count.is_some_and(|n| n <= 0)
+        || !intersects(&item, &rule.from, tags) { return Ok(false); }
+    let components = stack.get("components").map(|v| v.as_object().ok_or("invalid output components")).transpose()?;
+    if item == rule.to && components.is_none_or(|m| m.is_empty()) { return Ok(false); }
+    // ItemStackKJS.replaceThisWith copies only the old count onto the new stack.
+    let mut result = mod_api::serde_json::json!({"id":rule.to});
+    if let Some(n) = count { result["count"] = n.into(); }
+    *stack = result;
+    Ok(true)
+}
+
+pub(crate) fn builtin_inputs(kind: &str) -> bool {
+    inputs(kind).is_ok()
 }
 
 pub(crate) fn apply(
@@ -155,6 +408,7 @@ pub(crate) fn apply(
     let mut selected = rules.iter().filter(|rule| rule.selects(id, &kind)).peekable();
     if selected.peek().is_none() { return Ok(false); }
     let schema = inputs(&kind)?;
+    if matches!(schema, Inputs::Smithing) { validate_smithing(&kind, recipe)?; }
     let mut changed = false;
     for rule in selected {
         let mut replace = |slot: &mut Value| {
@@ -176,7 +430,7 @@ pub(crate) fn apply(
                 slots.iter_mut().for_each(&mut replace);
             },
             Inputs::Single => if let Some(slot) = recipe.get_mut("ingredient") { replace(slot); },
-            Inputs::Smithing => for name in ["template", "base", "addition"] {
+            Inputs::Smithing => for name in SMITHING_INPUTS {
                 if let Some(slot) = recipe.get_mut(name) { replace(slot); }
             },
         }
@@ -329,6 +583,50 @@ mod tests {
     }
 
     #[test]
+    fn transform_empty_slots_stay_absent_in_search_and_replacement() {
+        let kind = "minecraft:smithing_transform";
+        let tags = Tags::from([("t:bases".into(), HashSet::from(["t:a".into()]))]);
+        for template in [false, true] {
+            for addition in [false, true] {
+                let mut recipe = json!({"type":kind,"base":"#t:bases","result":{"id":"t:out"}});
+                if template { recipe["template"] = json!("t:pattern"); }
+                if addition { recipe["addition"] = json!("t:extra"); }
+                for (item, hit) in [("t:a", true), ("t:pattern", template), ("t:extra", addition),
+                                    ("t:out", false), ("minecraft:air", false)] {
+                    assert_eq!(matches_input(kind, &recipe, item, &tags).unwrap(), Some(hit));
+                }
+                let mut expected = recipe.clone();
+                expected["base"] = json!("t:b");
+                assert!(apply("t:id", &mut recipe, &[rule(kind,"t:a","t:b")], &tags).unwrap());
+                assert_eq!(recipe, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_smithing_slots_fail_before_matching_or_editing() {
+        for kind in ["minecraft:smithing_transform", "minecraft:smithing_trim"] {
+            let rules = [rule(kind, "t:a", "t:b")];
+            for name in SMITHING_INPUTS {
+                for invalid in [None, Some(Value::Null), Some(json!([])), Some(json!("air")),
+                                Some(json!({"item":"minecraft:air"})), Some(json!({}))] {
+                    let mut recipe = json!({"type":kind,"template":"t:a","base":"t:a","addition":"t:a"});
+                    if let Some(value) = invalid {
+                        recipe[name] = value;
+                    } else if kind == "minecraft:smithing_trim" || name == "base" {
+                        recipe.as_object_mut().unwrap().remove(name);
+                    } else { continue; }
+                    let before = recipe.clone();
+                    let error = format!("invalid {kind} input field {name}");
+                    assert_eq!(matches_input(kind, &recipe, "t:a", &Tags::new()), Err(error.clone()));
+                    assert_eq!(apply("t:id", &mut recipe, &rules, &Tags::new()), Err(error));
+                    assert_eq!(recipe, before);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn scalar_schema_inputs_only_and_combined_filters() {
         let mut recipe = json!({"type":"minecraft:smithing_transform","template":"t:a",
             "base":{"item":"t:a"},"addition":"t:a","result":{"id":"t:a"}});
@@ -342,5 +640,104 @@ mod tests {
         assert!(apply("t:id", &mut cooking, &[rule("smelting","t:a","t:b")], &Tags::new()).unwrap());
         assert_eq!(cooking["ingredient"], "t:b");
         assert_eq!(cooking["result"], "t:a");
+    }
+
+    #[test]
+    fn custom_and_neoforge_ingredients_match_or_fail_closed() {
+        let tags = Tags::from([
+            ("c:chests".into(), HashSet::from(["minecraft:chest".into(), "t:special_chest".into()])),
+            ("t:potions".into(), HashSet::from(["minecraft:potion".into()])),
+            ("t:special".into(), HashSet::from(["t:special_chest".into()])),
+        ]);
+        let comp = json!({"type":"neoforge:components","items":"minecraft:potion","components":{"minecraft:potion_contents":{"potion":"minecraft:regeneration"}}});
+        assert!(matches_slot(&comp, "minecraft:potion", &tags).unwrap());
+        assert!(matches_slot(&comp, "#t:potions", &tags).unwrap());
+        assert!(!matches_slot(&comp, "minecraft:stone", &tags).unwrap());
+
+        let diff = json!({"type":"neoforge:difference","base":{"tag":"c:chests"},"subtracted":{"item":"t:special_chest"}});
+        assert!(matches_slot(&diff, "minecraft:chest", &tags).unwrap());
+        assert!(!matches_slot(&diff, "t:special_chest", &tags).unwrap());
+        assert!(matches_slot(&diff, "#c:chests", &tags).unwrap());
+        assert!(!matches_slot(&diff, "#t:special", &tags).unwrap());
+
+        let inter = json!({"type":"neoforge:intersection","children":[{"tag":"c:chests"},{"tag":"t:special"}]});
+        assert!(matches_slot(&inter, "t:special_chest", &tags).unwrap());
+        assert!(!matches_slot(&inter, "minecraft:chest", &tags).unwrap());
+
+        let custom = json!({"type":"t:registered"});
+        assert!(matches_slot(&custom, "minecraft:chest", &tags).is_err());
+        let lookup = |k: &str| -> Option<crate::recipe_providers::IngredientMatcher> {
+            (k == "t:registered").then_some(|_, sel, tags| Ok(intersects("#c:chests", sel, tags)))
+        };
+        assert!(matches_slot_with(&custom, "minecraft:chest", &tags, &lookup).unwrap());
+        assert!(!matches_slot_with(&custom, "minecraft:stone", &tags, &lookup).unwrap());
+    }
+
+    #[test]
+    fn output_replacement_skips_unknown_empty_and_unchanged_results() {
+        let rule = OutputReplacement::parse(&json!("one"), "stone", "stone").unwrap();
+        for mut recipe in [
+            json!({"type":"t:unknown","result":{"id":"stone","components":{"x:y":1}}}),
+            json!({"type":SHAPED,"result":{"id":"stone","count":0,"components":{"x:y":1}}}),
+            json!({"type":SHAPED,"result":"stone"}),
+        ] {
+            let before = recipe.clone();
+            assert!(!apply_output("minecraft:one", &mut recipe, std::slice::from_ref(&rule), &Tags::new()).unwrap());
+            assert_eq!(recipe, before);
+        }
+    }
+
+    #[test]
+    fn output_replacement_parses_id_custom_type_and_selects() {
+        let by_id = OutputReplacement::parse(&json!("one"), "#c:ingots/iron", "iron_ingot").unwrap();
+        assert_eq!(by_id, OutputReplacement {
+            kind: None,
+            id: Some("minecraft:one".into()),
+            from: "#c:ingots/iron".into(),
+            to: "minecraft:iron_ingot".into(),
+        });
+        assert!(by_id.selects("minecraft:one", "t:custom_machine"));
+        assert!(!by_id.selects("minecraft:two", "t:custom_machine"));
+
+        let custom = OutputReplacement::parse(&json!({"type":"t:custom_machine"}), "stone", "t:out").unwrap();
+        assert_eq!(custom, OutputReplacement {
+            kind: Some("t:custom_machine".into()),
+            id: None,
+            from: "minecraft:stone".into(),
+            to: "t:out".into(),
+        });
+        assert!(custom.selects("t:any", "t:custom_machine"));
+        assert!(!custom.selects("t:any", SHAPED));
+        assert!(InputReplacement::parse(&json!({"type":"t:custom_machine"}), "stone", "t:out").is_err());
+
+        let both = OutputReplacement::parse(&json!({"id":"one","type":"smelting"}), "#planks", "t:plank").unwrap();
+        assert_eq!(both, OutputReplacement {
+            kind: Some("minecraft:smelting".into()),
+            id: Some("minecraft:one".into()),
+            from: "#minecraft:planks".into(),
+            to: "t:plank".into(),
+        });
+        assert!(both.selects("minecraft:one", "minecraft:smelting"));
+        assert!(!both.selects("minecraft:two", "minecraft:smelting"));
+        assert!(!both.selects("minecraft:one", SHAPED));
+    }
+
+    #[test]
+    fn output_replacement_rejects_tag_target_and_invalid_selectors() {
+        for target in ["#c:ingots/iron", "#planks", "/stone/", "air"] {
+            assert!(OutputReplacement::parse(&json!({"id":"t:id"}), "stone", target).is_err());
+        }
+        for bad_selector in [
+            json!("*"),
+            json!("-"),
+            json!("/t:id/"),
+            json!({}),
+            json!({"mod":"t"}),
+            json!({"type":1}),
+            json!({"id":"/t:id/"}),
+        ] {
+            assert!(OutputReplacement::parse(&bad_selector, "stone", "dirt").is_err());
+        }
+        assert!(OutputReplacement::parse(&json!({"id":"t:id"}), "/stone/", "dirt").is_err());
     }
 }

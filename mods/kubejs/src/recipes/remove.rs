@@ -1,5 +1,5 @@
 use super::{
-    Cursor, Error, InputReplacement, Recipe,
+    Cursor, Error, InputReplacement, OutputReplacement, Recipe,
     event::{Arrays, Call},
     filter::{Candidate, Filter, Provider, State},
 };
@@ -12,8 +12,12 @@ use std::collections::{HashMap, HashSet};
 pub enum Edit {
     Remove { line: usize, original_ids: Vec<String>, metadata: Option<Value> },
     ReplaceInput(InputReplacement),
+    ReplaceOutput(OutputReplacement),
     /// Resolve at publication against current tags and winning original recipes.
     RenameInput { line: usize, input: String, suffix: String },
+    /// Resolve at publication against surviving original recipes in script order.
+    /// One object or an ordered array of objects sharing a single selection.
+    Merge { line: usize, filter: Value, patch: Value },
     Add(Recipe),
     Guarded(super::GuardedRecipe),
     /// An automatic ID base. Resolve takeId against the condition-approved
@@ -48,6 +52,10 @@ pub(super) fn resolve(
             Call::Info { line, message } => info(line, &message)?,
             Call::Add(recipe) => edits.push(Edit::Add(recipe)),
             Call::ReplaceInput(replacement) => edits.push(Edit::ReplaceInput(replacement)),
+            Call::ReplaceOutput(replacement) => {
+                if let Some(scope) = ids.as_deref_mut() { scope.outputs_edited = true; }
+                edits.push(Edit::ReplaceOutput(replacement));
+            }
             Call::Rename { line, filter, suffix } => {
                 let error = |message: String| Error { line, message };
                 let text = filter.as_object().filter(|m| m.len() == 1)
@@ -61,6 +69,26 @@ pub(super) fn resolve(
                     return Err(error("unsupported findRecipes input pattern or recipe ID suffix".into()));
                 }
                 edits.push(Edit::RenameInput { line, input, suffix });
+            }
+            Call::Merge { line, filter, mut patches } => {
+                let error = |message: String| Error { line, message };
+                Filter::parse(&filter, provider).map_err(error)?;
+                for patch in &patches {
+                    let Some(object) = patch.as_object() else {
+                        return Err(error("forEachRecipe merge patch must be a JSON object".into()));
+                    };
+                    if object.contains_key("type") {
+                        return Err(error("forEachRecipe merge cannot replace recipe type".into()));
+                    }
+                }
+                patches.retain(|p| !p.as_object().unwrap().is_empty());
+                let patch = match patches.len() {
+                    0 => continue,
+                    1 => patches.pop().unwrap(),
+                    _ => Value::Array(patches),
+                };
+                if let Some(scope) = ids.as_deref_mut() { scope.outputs_edited = true; }
+                edits.push(Edit::Merge { line, filter, patch });
             }
             Call::Guarded(guard) => edits.push(Edit::Guarded(guard)),
             Call::AutoCrafting { line, serializer, json } => {
@@ -79,6 +107,11 @@ pub(super) fn resolve(
             }
             Call::Remove { line, value } => {
                 let error = |message| Error { line, message };
+                // The live overlay owns the current output, including edits from earlier scripts.
+                if value.get("output").is_some() && ids.as_ref().is_some_and(|s| s.outputs_edited) {
+                    edits.push(Edit::Remove { line, original_ids: Vec::new(), metadata: Some(value) });
+                    continue;
+                }
                 // Nested tests and regexes see getOrCreateId at the point of
                 // the call. Do not fold them into the original-ID lookup set.
                 let deferred = schemas.is_some() && (value.get("id").and_then(Value::as_str)

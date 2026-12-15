@@ -63,7 +63,8 @@ fn late_declaration_failure_does_not_leak_prefix_or_repeat_mutations() {
         assert!(ids.load_script(format!("{first}\n{tail}")).is_err());
         assert!(ids.globals().literal(&["rows"]).is_err());
     }
-    ids.load_script(format!("{first}\nrows.push('b')")).unwrap();
+    let script = ids.load_script(format!("{first}\nrows.push('b')")).unwrap();
+    assert!(script.has_callbacks());
     assert_eq!(ids.globals().literal(&["rows"]).unwrap(), json!(["a","b"]));
 }
 

@@ -122,3 +122,109 @@ fn reject_invalid_actions_and_no_server_never_assembles() {
     }]);
     assert!(s.decode(&body.to_string()).is_err());
 }
+
+type TestTables = RwLock<Option<Tables<Recipe<String, Value>>>>;
+
+fn bind_test_recipe(kind: &'static str, body: &Value) -> Result<Recipe<String, Value>, String> {
+    Recipe::parse(kind, body, |key| match key {
+        "#t:missing" | "t:missing" => Err(format!("unresolved {key}")),
+        _ => Ok(vec![key.to_owned()]),
+    }, |stack| {
+        if stack["id"] == "t:bad_result" { Err("unresolved recipe stack".into()) }
+        else { Ok(stack.clone()) }
+    })
+}
+
+fn published(id: &str, kind: &'static str, body: &Value) -> (String, String, String) {
+    let serializer = Serializer(kind);
+    let value = serializer.decode(&body.to_string()).unwrap();
+    (id.into(), kind.into(), serializer.write(&value).unwrap())
+}
+
+#[test]
+fn published_rows_isolate_failures_and_foreign_serializers() {
+    let store = TestTables::new(None);
+    let good = json!({"ingredients":["t:a"],"result":{"id":"t:out"}});
+    let shaped = json!({"pattern":["B"],"key":{"B":"t:b"},"result":{"id":"t:second"}});
+    let first = published("t:first", SHAPELESS, &good);
+    let last = published("t:last", SHAPED, &shaped);
+    let rows = [
+        first.clone(),
+        ("t:foreign".into(), "other:shapeless".into(), good.to_string()),
+        ("t:broken".into(), SHAPED.into(), "{".into()),
+        published("t:item", SHAPELESS, &json!({"ingredients":["t:missing"],"result":{"id":"t:out"}})),
+        published("t:tag", SHAPELESS, &json!({"ingredients":["#t:missing"],"result":{"id":"t:out"}})),
+        published("t:result", SHAPELESS, &json!({"ingredients":["t:a"],"result":{"id":"t:bad_result"}})),
+        last.clone(),
+    ];
+    replace_tables(&store, rows, bind_test_recipe);
+    let guard = store.read().unwrap();
+    let tables = guard.as_ref().unwrap();
+    assert_eq!(tables.values().map(HashMap::len).sum::<usize>(), 2);
+    assert!(tables[SHAPELESS][&first.2].matches(&cells("a"), 1));
+    assert!(tables[SHAPED][&last.2].matches(&cells("b"), 1));
+}
+
+#[test]
+fn published_generation_replaces_same_id_and_drops_missing_or_invalid_rows() {
+    let store = TestTables::new(None);
+    let body = json!({
+        "pattern":["A ", " B"], "key":{"A":"t:a","B":"t:b"},
+        "ingredients":["t:a","t:b"], "result":{"id":"t:out"}
+    });
+    let old = published("t:same", SHAPED, &body);
+    let other = published("t:same", SHAPELESS, &body);
+    assert_eq!(old.2, other.2);
+    replace_tables(&store, [old.clone()], bind_test_recipe);
+    assert!(!store.read().unwrap().as_ref().unwrap()[SHAPED][&old.2].matches(&cells("ab  "), 2));
+    replace_tables(&store, [other.clone()], bind_test_recipe);
+    {
+        let guard = store.read().unwrap();
+        let tables = guard.as_ref().unwrap();
+        assert!(!tables.contains_key(SHAPED));
+        assert!(tables[SHAPELESS][&other.2].matches(&cells("ab  "), 2));
+    }
+    let changed = published("t:same", SHAPELESS, &json!({"ingredients":["t:b"],"result":{"id":"t:new"}}));
+    replace_tables(&store, [changed.clone()], bind_test_recipe);
+    {
+        let guard = store.read().unwrap();
+        let rows = &guard.as_ref().unwrap()[SHAPELESS];
+        assert!(!rows.contains_key(&other.2));
+        assert_eq!(rows[&changed.2].result["id"], "t:new");
+    }
+    replace_tables(&store, [("t:same".into(), "other:crafting".into(), changed.2)], bind_test_recipe);
+    assert!(store.read().unwrap().as_ref().unwrap().is_empty());
+    replace_tables(&store, [old.clone()], bind_test_recipe);
+    replace_tables(&store, [published("t:same", SHAPELESS,
+        &json!({"ingredients":["t:missing"],"result":{"id":"t:out"}}))], bind_test_recipe);
+    assert!(store.read().unwrap().as_ref().unwrap().is_empty());
+    replace_tables(&store, [old], bind_test_recipe);
+    replace_tables(&store, [], bind_test_recipe);
+    assert!(store.read().unwrap().as_ref().unwrap().is_empty());
+}
+
+#[test]
+fn published_recipe_preserves_first_action_breakage_and_container_defaults() {
+    let store = TestTables::new(None);
+    let replacement = json!({"id":"t:jar","count":2,"components":{"t:filled":true}});
+    let body = json!({
+        "ingredients":["t:a","t:b","t:c","t:d"], "result":{"id":"t:out","count":3},
+        "kubejs:ingredient_actions":[
+            {"filter":{"item":{"item":"t:a"}},"action":{"type":"kubejs:damage","damage":2}},
+            {"filter":{"item":{"item":"t:a"}},"action":{"type":"kubejs:keep"}},
+            {"filter":{"item":{"item":"t:b"}},"action":{"type":"kubejs:replace","item":replacement}},
+            {"filter":{"item":{"item":"t:c"}},"action":{"type":"kubejs:keep"}}
+        ]
+    });
+    let row = published("t:actions", SHAPELESS, &body);
+    replace_tables(&store, [row.clone()], bind_test_recipe);
+    let guard = store.read().unwrap();
+    let bound = &guard.as_ref().unwrap()[SHAPELESS][&row.2];
+    let grid = cells("abcd");
+    assert!(bound.matches(&grid, 2));
+    assert_eq!(bound.result["count"], 3);
+    assert_eq!(bound.returns(&grid, 2, |_| (3, 10)).unwrap(),
+        [Damaged(5), Replace(&replacement), KeepOne, Default]);
+    assert_eq!(bound.returns(&grid, 2, |_| (8, 10)).unwrap(),
+        [Empty, Replace(&replacement), KeepOne, Default]);
+}

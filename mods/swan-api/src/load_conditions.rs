@@ -2,9 +2,9 @@
 //!
 //! `content_root_with_conditions` builds the prepared root with the load's
 //! registered condition table, but `load_world_rest` hands `initial_sources`
-//! a fresh `LoadConditions::new(..)` without it. The publisher keeps that table
-//! keyed by the exact prepared root it produced; the consumers adopt it only
-//! for that exact root.
+//! and `StationData::from_sources` a fresh `LoadConditions::new(..)` without
+//! it. The publisher keeps that table keyed by the exact prepared root it
+//! produced; the consumers adopt it only for that exact root.
 //!
 //! A content root built with registered handlers gets a unique path per build
 //! (`resource_root_with_conditions` hashes the build time into its stamp), so

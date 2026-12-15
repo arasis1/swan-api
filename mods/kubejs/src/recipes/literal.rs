@@ -6,6 +6,7 @@ const MAX_DEPTH: usize = 64;
 
 #[derive(Clone, Copy)]
 pub(super) enum Mode<'a> {
+    Merge,
     Recipe,
     Filter(&'a Arrays),
     Schema(&'a Arrays),
@@ -14,7 +15,7 @@ pub(super) enum Mode<'a> {
 impl<'a> Mode<'a> {
     fn arrays(self) -> Option<&'a Arrays> {
         match self {
-            Mode::Recipe => None,
+            Mode::Recipe | Mode::Merge => None,
             Mode::Filter(a) | Mode::Schema(a) => Some(a),
         }
     }
@@ -117,7 +118,7 @@ impl Cursor<'_> {
         let arrays = mode.arrays();
         let filter = matches!(mode, Mode::Filter(_));
         self.skip()?;
-        if !filter && let Some(json) = self.stack_expression()? {
+        if !filter && !matches!(mode, Mode::Merge) && let Some(json) = self.stack_expression()? {
             // WithCodec.toJson delegates to ItemStack.CODEC. Preserve the
             // entire encoded stack when embedding it in a recipe or schema.
             let end = self.pos;
@@ -150,10 +151,12 @@ impl Cursor<'_> {
                 }
                 out.push(']');
             }
+            Some(b'`') if matches!(mode, Mode::Merge) => return Err(self.error("expected literal merge string")),
             Some(b'`' | b'"' | b'\'') => quoted(out, &self.string()?),
             Some(b'-' | b'0'..=b'9') => out.push_str(&self.number()?),
             Some(b'/') if filter => quoted(out, &self.filter_regex()?),
-            _ if arrays.is_some() || self.binding.is_some() || !self.globals.is_empty() => {
+            _ if !matches!(mode, Mode::Merge)
+                && (arrays.is_some() || self.binding.is_some() || !self.globals.is_empty()) => {
                 let name = self.ident()?;
                 if matches!(name.as_str(), "true" | "false" | "null") {
                     out.push_str(&name);

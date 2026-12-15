@@ -27,7 +27,7 @@ struct Bound {
     defaults: HashMap<ItemKey, Defaults>,
 }
 
-type Tables = HashMap<&'static str, HashMap<String, Arc<Bound>>>;
+type Tables<T = Bound> = HashMap<&'static str, HashMap<String, Arc<T>>>;
 static SERVER: RwLock<Option<Tables>> = RwLock::new(None);
 
 pub(crate) fn clear() {
@@ -74,34 +74,42 @@ fn bind(host: &dyn Host, kind: &str, body: &Value) -> Result<Bound, String> {
     Ok(Bound { recipe, defaults })
 }
 
-// The same type-free JSON is supplied to CraftingRecipeKind::decode. Distinct
-// IDs with identical bodies share the behavior, never an inventory or cursor.
-fn document(row: &mod_api::Recipe) -> Option<(&'static str, Value)> {
-    let kind = match row.json["type"].as_str()? {
-        SHAPED => SHAPED,
-        SHAPELESS => SHAPELESS,
-        _ => return None,
-    };
-    let mut body = row.json.as_object()?.clone();
-    body.remove("type");
-    Some((kind, Value::Object(body)))
+/// The owning serializer writes its decoded, type-free value. The engine has
+/// already resolved ID overrides and removals before building this snapshot.
+pub(crate) fn bind_published(host: &dyn Host, rows: impl IntoIterator<Item = (String, String, String)>) {
+    replace_tables(&SERVER, rows, |kind, body| bind(host, kind, body));
 }
 
-/// Call from the server's TagsUpdateCause::ServerDataLoad, including reload.
-/// An unavailable binding cannot match. Never reuse the previous reload's keys.
-pub(crate) fn tags_updated(host: &dyn Host) {
-    clear();
+fn replace_tables<T>(
+    store: &RwLock<Option<Tables<T>>>,
+    rows: impl IntoIterator<Item = (String, String, String)>,
+    mut binder: impl FnMut(&'static str, &Value) -> Result<T, String>,
+) {
+    *store.write().unwrap_or_else(|e| e.into_inner()) = None;
     let mut next = Tables::new();
-    for row in host.recipes_of_type("minecraft:crafting").iter() {
-        let Some((kind, body)) = document(row) else { continue };
-        match bind(host, kind, &body) {
-            Ok(recipe) => {
-                next.entry(kind).or_default().insert(body.to_string(), Arc::new(recipe));
+    for (id, serializer, json) in rows {
+        let kind = match serializer.as_str() {
+            SHAPED => SHAPED,
+            SHAPELESS => SHAPELESS,
+            _ => continue,
+        };
+        let body: Value = match serde_json::from_str(&json) {
+            Ok(body) => body,
+            Err(error) => {
+                eprintln!("[KubeJS] {id} cannot match: {error}");
+                continue;
             }
-            Err(error) => eprintln!("[KubeJS] {} cannot match: {error}", row.id),
+        };
+        match binder(kind, &body) {
+            Ok(recipe) => {
+                // Serializer::write returns the exact String used by matches,
+                // assemble and remaining_items, including any component keys.
+                next.entry(kind).or_default().insert(json, Arc::new(recipe));
+            }
+            Err(error) => eprintln!("[KubeJS] {id} cannot match: {error}"),
         }
     }
-    *SERVER.write().unwrap_or_else(|e| e.into_inner()) = Some(next);
+    *store.write().unwrap_or_else(|e| e.into_inner()) = Some(next);
 }
 
 impl Serializer {

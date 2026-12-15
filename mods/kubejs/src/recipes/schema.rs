@@ -64,10 +64,32 @@ pub trait SchemaProvider {
         Err(format!("unbound input components for {}", recipe["type"]))
     }
 
+    /// Visit replaceable item INPUT ingredients in schema order. The callback
+    /// sees an unsized ingredient and writes a string ID or #tag on change.
+    /// Providers retain counts and encode changed values in their own codec.
+    fn visit_item_inputs(&self, recipe: &mut Value,
+        _visit: &mut dyn FnMut(&mut Value) -> Result<(), String>) -> Result<(), String> {
+        Err(format!("unsupported replaceInput for {}", recipe["type"]))
+    }
+
     /// KubeRecipe.hasOutput delegates to each OUTPUT component's matches().
     /// A named JSON field is insufficient evidence of that role.
     fn matches_output(&self, recipe: &Value, _items: &std::collections::HashSet<String>) -> Result<bool, String> {
         Err(format!("unbound output components for {}", recipe["type"]))
+    }
+
+    /// Look up an item tag by qualified ID without '#'. Members are in registry
+    /// order for the current overlay. Missing tags are empty, unavailable lookup
+    /// is an error. Tag-dependent originals must reach the overlay as pack rows.
+    fn matches_output_with_tags(&self, recipe: &Value, items: &std::collections::HashSet<String>,
+        _tags: &dyn Fn(&str) -> Result<Vec<String>, String>) -> Result<bool, String> {
+        self.matches_output(recipe, items)
+    }
+
+    /// Visit mutable ItemStack OUTPUT components in schema order.
+    fn visit_item_outputs(&self, recipe: &mut Value,
+        _visit: &mut dyn FnMut(&mut Value) -> Result<(), String>) -> Result<(), String> {
+        Err(format!("unsupported replaceOutput for {}", recipe["type"]))
     }
     /// Offline callers supply the complete original table. A live adapter
     /// with narrower authority must reject filters outside that table.

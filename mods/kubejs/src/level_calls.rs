@@ -87,6 +87,7 @@ pub(crate) struct Snapshot {
     pub successes: std::collections::HashSet<String>,
     pub entity_callbacks: std::sync::Arc<[EntityCallback]>,
     pub native_interactions: std::sync::Arc<[crate::native_events::Handler]>,
+    pub native_groups: crate::native_events::Groups,
     pub expiries: std::sync::Arc<[crate::native_events::OnExpiry]>,
     pub item_tags: std::sync::Arc<[crate::recipes::item_tags::Op]>,
     pub block_tags: std::sync::Arc<[crate::recipes::item_tags::Op]>,
@@ -137,6 +138,10 @@ pub fn removed_item_entries() -> std::sync::Arc<[crate::recipes::viewer_entries:
 pub fn removed_categories() -> std::sync::Arc<std::collections::BTreeSet<String>> {
     LIVE.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
         .map(|s| s.removed_categories.clone()).unwrap_or_default()
+}
+
+pub(crate) fn native_group(class: &str) -> Option<std::sync::Arc<crate::native_events::Group>> {
+    LIVE.lock().unwrap_or_else(|p| p.into_inner()).as_ref()?.native_groups.get(class).cloned()
 }
 
 pub(crate) fn callbacks() -> crate::server_events::Callbacks {

@@ -104,15 +104,22 @@ fn kubejs_stage_world_tables(
             // swap or removal when the engine reads the edited layer again.
             let filters = plan.has_replacements().then(||
                 horizon_items::recipe_filters::RecipeFilters::load(root, &overlay));
-            plan.apply_to_layers(rows, tags.as_ref(), |id| items.get(id).is_some(),
+            plan.apply_to_layers_with_tags(rows, tags.as_ref(), |id| items.get(id).is_some(),
                 |message| eprintln!("[KubeJS] WARN {message}"), &mut files, |id, mut entry| {
                     if let Some(filters) = filters.as_ref().filter(|f| !f.is_empty()) {
                         let expected = entry.clone();
                         if !filters.apply(id, &mut entry) || entry != expected {
-                            return Err(format!("replaceInput conflicts with native filters for {id}"));
+                            return Err(format!("recipe edit conflicts with native filters for {id}"));
                         }
                     }
                     Ok(())
+                }, Some(&items.registry_order), |files| {
+                    // Output-only plans load lazily from the same edited layers.
+                    let current = horizon_world::loot::PackOverlay { conditions: &conditions, files };
+                    let tags = horizon_items::items::load_tags(root, "item", &current)
+                        .map_err(|e| e.to_string())?;
+                    conditions.check_errors().map_err(|e| e.to_string())?;
+                    Ok(tags)
                 })
         })();
         kubejs::recipe_providers::stage_filter_result(result);

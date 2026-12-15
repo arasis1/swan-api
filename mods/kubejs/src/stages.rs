@@ -32,10 +32,44 @@ pub fn add_detached(
     tags: &mut Vec<String>,
     key: &str,
 ) -> bool {
-    if tags.len() >= 1024 || tags.iter().any(|tag| tag == key) {
-        return false;
+    change_detached(tags, key, true, |added| send_change(host, id, key, added))
+}
+
+/// Remove from the captured player's tags, even if its UUID is online again.
+pub fn remove_detached(
+    host: &mut dyn ServerHost,
+    id: u128,
+    tags: &mut Vec<String>,
+    key: &str,
+) -> bool {
+    change_detached(tags, key, false, |added| send_change(host, id, key, added))
+}
+
+fn change_detached(tags: &mut Vec<String>, key: &str, added: bool, notify: impl FnOnce(bool)) -> bool {
+    if added {
+        if tags.len() >= 1024 || tags.iter().any(|tag| tag == key) {
+            return false;
+        }
+        tags.push(key.to_owned());
+    } else {
+        let Some(index) = tags.iter().position(|tag| tag == key) else { return false };
+        tags.remove(index);
     }
-    tags.push(key.to_owned());
-    send_change(host, id, key, true);
+    notify(added);
     true
+}
+
+#[test]
+fn detached_changes_notify_only_on_set_changes() {
+    let mut tags: Vec<_> = (0..1024).map(|n| n.to_string()).collect();
+    let mut changes = Vec::new();
+    let mut notify = |added| changes.push(added);
+    assert!(!change_detached(&mut tags, "extra", true, &mut notify));
+    assert!(change_detached(&mut tags, "1", false, &mut notify));
+    assert_eq!(&tags[..2], ["0", "2"]);
+    assert!(!change_detached(&mut tags, "1", false, &mut notify));
+    assert!(!change_detached(&mut tags, "2", true, &mut notify));
+    assert!(change_detached(&mut tags, "1", true, &mut notify));
+    assert_eq!(tags.len(), 1024);
+    assert_eq!(changes, [false, true]);
 }

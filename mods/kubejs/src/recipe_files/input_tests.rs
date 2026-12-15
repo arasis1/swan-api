@@ -50,7 +50,7 @@ fn root_plugin_callbacks_use_real_bindings_in_priority_order() {
     let callbacks = &result.snapshot.callbacks;
     assert_eq!(callbacks.len(), 3);
     for ((owner, program), expected) in callbacks.iter().zip(["first()", "second()", "third()"]) {
-        assert!(std::ptr::eq(*owner, &LISTENER));
+        assert!(matches!(owner, crate::server_events::Compiler::Plain(l) if std::ptr::eq(*l, &LISTENER)));
         let (body, limit) = program.downcast_ref::<(String, mod_api::serde_json::Value)>().unwrap();
         assert_eq!(body, expected);
         assert_eq!(*limit, 42);

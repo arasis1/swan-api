@@ -6,6 +6,7 @@ pub(super) type Bindings = HashMap<String, Element>;
 
 #[derive(Clone)]
 pub(super) enum Element {
+    Native(std::sync::Arc<crate::bindings::NativeClass>, Option<String>),
     Text(String),
     ItemStack(String),
     Undefined,
@@ -33,6 +34,7 @@ impl Element {
     pub(super) fn write(&self, out: &mut String, filter: bool) -> Result<(), &'static str> {
         match self {
             Self::Text(s) => quoted(out, s),
+            Self::Native(..) => return Err("native handle is not a recipe literal"),
             Self::ItemStack(json) => out.push_str(json),
             Self::Undefined => return Err("missing tuple field requires an explicit fallback"),
             Self::Integer(n) => out.push_str(&n.to_string()),

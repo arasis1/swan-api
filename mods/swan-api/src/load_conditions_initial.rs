@@ -1,7 +1,5 @@
-// 11cd4438 initial_sources. load_world_rest passes a fresh unregistered
-// LoadConditions::new(inventory) for the prepared root. Adopt the table that
-// built exactly this root, then run the stock body with it; otherwise the
-// stock body runs unchanged and keeps refusing unknown conditions.
+// Adopt only the table that built this root, preserving an already registered
+// overlay. Both views must reach the same pre-resolution callback.
 fn pack_initial_conditions_sources(
     root: &std::path::Path,
     item_data: &ItemData,
@@ -10,25 +8,23 @@ fn pack_initial_conditions_sources(
     use horizon_world::conditions::LoadConditions;
     use horizon_world::native_load_context::DataLoadOrigin;
     use std::ops::ControlFlow;
-    let Ok(inventory) = horizon_mod_package::enabled::EnabledMods::read(root) else {
-        return ControlFlow::Continue(());
-    };
-    let bare = LoadConditions::new(inventory.server_ids());
-    let Some(table) = swan_api::load_conditions::__adopt::<LoadConditions>(
-        root,
-        !overlay.conditions.has_registered() && *overlay.conditions == bare,
-    ) else {
-        return ControlFlow::Continue(());
-    };
-    // Same mod list and feature flags as the stock view; only the handlers differ.
-    let conditions = table.with_mod_inventory(inventory.server_ids());
-    if conditions.feature_flags() != bare.feature_flags() {
-        return ControlFlow::Continue(());
-    }
+    let adopted = horizon_mod_package::enabled::EnabledMods::read(root).ok().and_then(|inventory| {
+        let bare = LoadConditions::new(inventory.server_ids());
+        let table = swan_api::load_conditions::__adopt::<LoadConditions>(
+            root,
+            !overlay.conditions.has_registered() && *overlay.conditions == bare,
+        )?;
+        let conditions = table.with_mod_inventory(inventory.server_ids());
+        (conditions.feature_flags() == bare.feature_flags()).then_some(conditions)
+    });
     let bound = horizon_world::loot::PackOverlay {
-        conditions: &conditions,
+        conditions: adopted.as_ref().unwrap_or(overlay.conditions),
         files: overlay.files,
     };
+    pack_recipe_sources::intercept(root, item_data, &bound, pack_recipe_sources::Load::Initial)?;
+    if adopted.is_none() {
+        return ControlFlow::Continue(());
+    }
     let context = item_data.context();
     ControlFlow::Break(if context.origin() == DataLoadOrigin::ServerDataLoad {
         server_sources_with(root, item_data, &bound, || Ok(context.clone()))

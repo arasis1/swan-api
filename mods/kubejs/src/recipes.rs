@@ -4,6 +4,8 @@
 mod lex;
 #[path = "recipes/startup_fluids.rs"]
 pub mod startup_fluids;
+pub(crate) mod startup_blocks;
+pub(crate) mod startup_items;
 #[path = "recipes/arrays.rs"]
 mod arrays;
 #[path = "recipes/globals.rs"]
@@ -17,6 +19,7 @@ mod function_decls;
 #[path = "recipes/listeners.rs"]
 pub mod listeners;
 pub mod calls;
+pub mod callback;
 #[path = "recipes/item_tags.rs"]
 pub mod item_tags;
 pub mod viewer_entries;
@@ -31,7 +34,7 @@ mod crafting;
 pub(crate) use crafting::vanilla_slots;
 #[path = "recipes/stacks.rs"]
 mod stacks;
-pub use stacks::component_assignments;
+pub use stacks::{component_assignments, component_tag_assignments};
 mod cooking;
 #[path = "recipes/filter.rs"]
 pub mod filter;
@@ -40,6 +43,14 @@ pub(crate) mod replacement;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputReplacement {
+    pub kind: Option<String>,
+    pub id: Option<String>,
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputReplacement {
     pub kind: Option<String>,
     pub id: Option<String>,
     pub from: String,

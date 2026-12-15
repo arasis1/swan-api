@@ -4,33 +4,126 @@ use super::{Active, HashSet, Table, Value, Arc};
 use crate::recipe_files::publish::{Addition, Winners};
 use crate::recipes::filter::{Candidate, Provider, Role};
 
+fn item_selector(value: &Value) -> Result<HashSet<String>, String> {
+    let entries = value.as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(value));
+    if entries.is_empty() { return Err("empty item selector".into()); }
+    entries.iter().map(|v| {
+        let text = v.as_str().ok_or("expected a literal item or item tag")?;
+        crate::recipes::replacement::ingredient_for("recipe filter", text)
+    }).collect()
+}
+
+type OutputTags<'a> = dyn Fn(&str) -> Result<Vec<String>, String> + 'a;
+
+fn unavailable_tag(id: &str) -> Result<Vec<String>, String> {
+    Err(format!("ordered item tag lookup unavailable for {id}"))
+}
+
+impl Active {
+    // The parser has no host. Only recognize registered names here, then
+    // resolve the enabled schema against the actual overlay at execution.
+    pub(crate) fn registered_serializer(kind: &str) -> bool {
+        super::REGISTERED.lock().unwrap_or_else(|p| p.into_inner()).contains_key(kind)
+    }
+
+    // Only UnknownKubeRecipe consults matchJsonRecipes. Explicit component
+    // schemas still match, even when the raw codec owns the original row.
+    fn match_component(&self, kind: &str, match_json: bool,
+        matches: impl FnOnce(&dyn super::SchemaProvider) -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        let schema = self.schema(kind)?;
+        if !match_json && schema.raw_json_id(kind) { return Ok(false); }
+        matches(schema)
+    }
+}
+
 impl Provider for Table<'_> {
     type Selector = HashSet<String>;
 
-    fn bind(&self, role: Role, value: &Value) -> Result<Self::Selector, String> {
-        if role != Role::Output { return Err("unbound input selector".into()); }
-        let entries = value.as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(value));
-        if entries.is_empty() { return Err("empty item output selector".into()); }
-        let mut ids = HashSet::new();
-        for entry in entries {
-            let id = entry.as_str().ok_or("expected literal item output")?;
-            if !id.contains(':') || mod_api::Identifier::parse(id).is_err() {
-                return Err(format!("expected qualified item output, got {id}"));
-            }
-            ids.insert(id.to_owned());
-        }
-        Ok(ids)
+    fn bind(&self, _: Role, value: &Value) -> Result<Self::Selector, String> {
+        item_selector(value)
     }
 
-    fn matches(&self, recipe: &Candidate<'_>, _: Role, items: &Self::Selector) -> Result<bool, String> {
-        self.active.schema(recipe.serializer)?.matches_output(recipe.json, items)
+    fn matches(&self, recipe: &Candidate<'_>, role: Role, items: &Self::Selector) -> Result<bool, String> {
+        self.active.match_component(recipe.serializer, self.match_json, |schema| {
+            if role == Role::Input || items.iter().any(|id| id.starts_with('#')) {
+                return Err("ingredient matching requires the current recipe overlay".into());
+            }
+            // Delegated originals run before pack selection. Never use the
+            // previous reload's tags or turn an unavailable lookup into a miss.
+            schema.matches_output_with_tags(recipe.json, items, &unavailable_tag)
+        })
+    }
+}
+
+// One view per surviving original, shared by ordered filters and renames.
+struct RowRoles<'a> {
+    plan: &'a OutputPlan,
+    output_tags: &'a OutputTags<'a>,
+    tags: &'a std::collections::HashMap<String, HashSet<String>>,
+    original: std::cell::OnceCell<Value>,
+}
+
+impl RowRoles<'_> {
+    fn source<'a>(&'a self, recipe: &'a Value) -> &'a Value {
+        // UnknownKubeRecipe caches the first getOriginalRecipe codec read.
+        let kind = recipe["type"].as_str().unwrap();
+        if self.plan.match_json && self.plan.active.0.contains_key(kind)
+            && self.plan.active.schema(kind).is_ok_and(|s| s.raw_json_id(kind)) {
+            self.original.get_or_init(|| recipe.clone())
+        } else { recipe }
+    }
+
+    fn input(&self, recipe: &Value, item: &str) -> Result<bool, String> {
+        self.plan.matches_input(self.source(recipe), item, self.tags)
+    }
+
+    fn output(&self, recipe: &Value, items: &HashSet<String>) -> Result<bool, String> {
+        if items.is_empty() { return Ok(false); }
+        self.plan.matches(recipe["type"].as_str().unwrap(), self.source(recipe), items, self.output_tags)
+    }
+}
+
+impl Provider for RowRoles<'_> {
+    type Selector = HashSet<String>;
+
+    fn bind(&self, _: Role, value: &Value) -> Result<Self::Selector, String> {
+        item_selector(value)
+    }
+
+    fn matches(&self, row: &Candidate<'_>, role: Role, items: &Self::Selector) -> Result<bool, String> {
+        match role {
+            Role::Input => {
+                for item in items {
+                    if self.input(row.json, item)? { return Ok(true); }
+                }
+                Ok(false)
+            }
+            Role::Output if items.iter().any(|id| id.starts_with('#')) => {
+                let mut expanded = HashSet::new();
+                for item in items {
+                    if let Some(tag) = item.strip_prefix('#') {
+                        if let Some(ids) = self.tags.get(tag) { expanded.extend(ids.iter().cloned()); }
+                    } else { expanded.insert(item.clone()); }
+                }
+                self.output(row.json, &expanded)
+            }
+            Role::Output => self.output(row.json, items),
+        }
     }
 }
 
 pub(crate) enum Mutation {
     Remove(crate::recipes::filter::Filter<std::convert::Infallible>),
+    RemoveOutput(Option<String>, HashSet<String>),
     Replace(Vec<crate::recipes::InputReplacement>),
+    ReplaceOutput(Vec<crate::recipes::OutputReplacement>),
     Rename { line: usize, input: String, suffix: String },
+    Merge {
+        line: usize,
+        filter: crate::recipes::filter::Filter<HashSet<String>>,
+        patch: mod_api::serde_json::Value,
+    },
 }
 
 impl Table<'_> {
@@ -99,11 +192,25 @@ impl OutputPlan {
     }
 
     pub fn has_replacements(&self) -> bool {
-        self.replacements.iter().any(|op| !matches!(op, Mutation::Remove(_)))
+        self.replacements.iter().any(|op| match op {
+            Mutation::Remove(_) | Mutation::RemoveOutput(..) => false,
+            Mutation::Replace(_) | Mutation::ReplaceOutput(_) | Mutation::Rename { .. }
+            | Mutation::Merge { .. } => true,
+        })
+    }
+
+    fn needs_replacement_tags(&self) -> bool {
+        self.replacements.iter().any(|op| match op {
+            Mutation::Remove(_) | Mutation::RemoveOutput(..) => false,
+            Mutation::Merge { filter, .. } => filter.any_component(|role, items|
+                role == Role::Input || items.iter().any(|id| id.starts_with('#'))),
+            Mutation::Replace(_) | Mutation::ReplaceOutput(_) | Mutation::Rename { .. } => true,
+        })
     }
 
     pub fn needs_item_tags(&self) -> bool {
-        self.has_replacements() || self.deferred.iter().any(|a| matches!(a, Addition::Guarded(g) if g.is_tag))
+        self.needs_replacement_tags()
+            || self.deferred.iter().any(|a| matches!(a, Addition::Guarded(g) if g.is_tag))
     }
 
     pub fn resolve_with_registry(&self, rows: impl IntoIterator<Item=(String, Value)>,
@@ -112,7 +219,7 @@ impl OutputPlan {
         -> Result<Vec<(String, Vec<u8>)>, String>
     {
         let mut changes = Vec::new();
-        let mut files = self.collect_files(rows, tags, registered, warn, &mut changes, &mut Vec::new())?;
+        let mut files = self.collect_files(rows, tags, &unavailable_tag, registered, warn, &mut changes, &mut Vec::new())?;
         files.extend(changes);
         Ok(files)
     }
@@ -124,9 +231,41 @@ impl OutputPlan {
         layers: &mut Vec<(String, Vec<Vec<u8>>)>,
         validate: impl Fn(&str, Value) -> Result<(), String>) -> Result<(), String>
     {
+        self.apply_to_layers_with_tags(rows, tags, registered, warn, layers, validate, None,
+            |_| Err("missing item tag loader".into()))
+    }
+
+    /// Only the staging helper has both the edited pack stack and registry order.
+    pub fn apply_to_layers_with_tags(&self, rows: impl IntoIterator<Item=(String, Value)>,
+        tags: Option<&std::collections::HashMap<String, HashSet<String>>>,
+        registered: impl Fn(&str) -> bool, warn: impl FnMut(&str),
+        layers: &mut Vec<(String, Vec<Vec<u8>>)>,
+        validate: impl Fn(&str, Value) -> Result<(), String>,
+        order: Option<&[Arc<str>]>,
+        load: impl Fn(&[(String, Vec<Vec<u8>>)]) -> Result<std::collections::HashMap<String, HashSet<String>>, String>,
+    ) -> Result<(), String> {
+        // Share an existing input snapshot or load on first actual output tag.
+        // Cache only requested tags for this pass, before publishing any edits.
+        let loaded = std::cell::OnceCell::new();
+        let cache = std::cell::RefCell::new(std::collections::HashMap::<String, Vec<String>>::new());
+        let output_tags = |id: &str| {
+            let Some(order) = order else { return unavailable_tag(id) };
+            if let Some(ids) = cache.borrow().get(id) { return Ok(ids.clone()); }
+            let current = match tags {
+                Some(tags) => tags,
+                None => loaded.get_or_init(|| load(layers)).as_ref().map_err(Clone::clone)?,
+            };
+            let ids: Vec<String> = match current.get(id) {
+                None => Vec::new(),
+                Some(members) => order.iter().filter(|item| members.contains(item.as_ref()))
+                    .map(|item| item.to_string()).collect(),
+            };
+            cache.borrow_mut().insert(id.to_owned(), ids.clone());
+            Ok(ids)
+        };
         let mut changes = Vec::new();
         let mut resolved = Vec::with_capacity(self.deferred.len());
-        let extra = self.collect_files(rows, tags, registered, warn, &mut changes, &mut resolved)?;
+        let extra = self.collect_files(rows, tags, &output_tags, registered, warn, &mut changes, &mut resolved)?;
         for (key, _) in &extra {
             if !key.starts_with("recipe/") && layers.iter().any(|(id, _)| id == key) {
                 return Err(format!("conflicting recipe overlay file {key}"));
@@ -159,12 +298,13 @@ impl OutputPlan {
 
     fn collect_files(&self, rows: impl IntoIterator<Item=(String, Value)>,
         tags: Option<&std::collections::HashMap<String, HashSet<String>>>,
+        output_tags: &OutputTags<'_>,
         registered: impl Fn(&str) -> bool, mut warn: impl FnMut(&str),
         changes: &mut Vec<(String, Vec<u8>)>, resolved: &mut Vec<Option<String>>)
         -> Result<Vec<(String, Vec<u8>)>, String>
     {
-        if self.has_replacements() && tags.is_none() {
-            return Err("missing current item tags for replaceInput or findRecipes".into());
+        if self.needs_replacement_tags() && tags.is_none() {
+            return Err("missing current item tags for recipe edits".into());
         }
         if self.deferred.is_empty() && self.replacements.is_empty() && !self.remove_all
             && self.ids.is_empty() && self.types.is_empty() && self.items.is_empty() && self.typed_outputs.is_empty() {
@@ -190,6 +330,13 @@ impl OutputPlan {
         }
         let mut winners = Winners::default();
         let item_exists = |id: &str| id != "minecraft:air" && registered(id);
+        for op in &self.replacements {
+            if let Mutation::ReplaceOutput(rules) = op {
+                if let Some(rule) = rules.iter().find(|rule| !item_exists(&rule.to)) {
+                    return Err(format!("invalid replaceOutput target {}", rule.to));
+                }
+            }
+        }
         for addition in &self.deferred {
             let guard = match addition {
                 Addition::Fixed(id, body) => {
@@ -222,19 +369,34 @@ impl OutputPlan {
         let added = |id: &str| self.added.contains_key(id) || winners.positions.contains_key(id);
         let mut remove = Vec::new();
         let renaming = self.replacements.iter().any(|op| matches!(op, Mutation::Rename { .. }));
+        let last_merge = self.replacements.iter().rposition(|op| matches!(op, Mutation::Merge { .. }));
         let mut published = std::collections::HashMap::new();
         for (id, mut recipe) in rows {
             let Some((_, path)) = id.split_once(':') else { unreachable!() };
             if path.starts_with('_') || self.added.contains_key(&id) { continue; }
             let Some(kind) = recipe.get("type").and_then(Value::as_str) else { continue };
+            let roles = RowRoles { plan: self, tags: tags_for_inputs, output_tags, original: Default::default() };
             if !self.remove_all && !self.ids.contains(&id) && !self.types.contains(kind)
-                && !self.matches(kind, &recipe).map_err(|e| format!("{id}: {e}"))? {
+                && !roles.output(&recipe, self.typed_outputs.get(kind).unwrap_or(&self.items))
+                    .map_err(|e| format!("{id}: {e}"))? {
                 if self.replacements.is_empty() { continue; }
                 let tags = tags_for_inputs;
                 let mut output = id.clone();
                 let mut changed = false;
                 let mut removed = false;
-                for op in &self.replacements {
+                let mut base: Option<Value> = None;
+                for (op_idx, op) in self.replacements.iter().enumerate() {
+                    // Replacements edit component values. merge rereads the last JSON,
+                    // including earlier merges, without resetting the recipe's ID.
+                    if base.is_none() && last_merge.is_some_and(|end| op_idx < end) {
+                        let kind = recipe["type"].as_str().unwrap();
+                        let selected = match op {
+                            Mutation::Replace(rules) => rules.iter().any(|r| r.selects(&id, kind)),
+                            Mutation::ReplaceOutput(rules) => rules.iter().any(|r| r.selects(&id, kind)),
+                            _ => false,
+                        };
+                        if selected { base = Some(recipe.clone()); }
+                    }
                     match op {
                         Mutation::Remove(filter) => {
                             let row = Candidate {
@@ -247,14 +409,76 @@ impl OutputPlan {
                                 break;
                             }
                         }
+                        Mutation::RemoveOutput(scope, items) => {
+                            let kind = recipe["type"].as_str().unwrap();
+                            if scope.as_deref().is_none_or(|s| s == kind)
+                                && roles.output(&recipe, items).map_err(|e| format!("{id}: {e}"))? {
+                                removed = true;
+                                break;
+                            }
+                        }
                         Mutation::Replace(rules) => {
-                            changed |= crate::recipes::replacement::apply(&id, &mut recipe, rules, tags)
-                                .map_err(|e| format!("{id}: {e}"))?;
+                            use crate::recipes::replacement;
+                            let kind = recipe["type"].as_str().unwrap();
+                            let Some((&kind, _)) = self.active.0.get_key_value(kind)
+                                .filter(|_| !replacement::builtin_inputs(kind)) else {
+                                changed |= replacement::apply(&id, &mut recipe, rules, tags)
+                                    .map_err(|e| format!("{id}: {e}"))?;
+                                continue;
+                            };
+                            let schema = self.active.schema(kind)?;
+                            let custom = |k: &str| self.active.ingredient(k);
+                            for rule in rules {
+                                changed |= rule.apply_to_schema(&id, &mut recipe, schema, tags, &custom)
+                                    .map_err(|e| format!("{id}: {e}"))?;
+                            }
+                        }
+                        Mutation::ReplaceOutput(rules) => {
+                            use crate::recipes::replacement;
+                            let kind = recipe["type"].as_str().unwrap();
+                            let Some((&kind, _)) = self.active.0.get_key_value(kind)
+                                .filter(|_| !replacement::output_stack(kind)) else {
+                                changed |= replacement::apply_output(&id, &mut recipe, rules, tags)
+                                    .map_err(|e| format!("{id}: {e}"))?;
+                                continue;
+                            };
+                            let schema = self.active.schema(kind)?;
+                            if schema.raw_json_id(kind) { continue; }
+                            for rule in rules.iter().filter(|r| r.selects(&id, kind)) {
+                                schema.visit_item_outputs(&mut recipe, &mut |stack| {
+                                    changed |= replacement::replace_output_stack(kind, stack, rule, tags)?;
+                                    Ok(())
+                                }).map_err(|e| format!("{id}: {e}"))?;
+                            }
                         }
                         Mutation::Rename { line, input, suffix } => {
-                            if self.matches_input(&recipe, input, tags)
+                            if roles.input(&recipe, input)
                                 .map_err(|e| format!("findRecipes line {line}, {id}: {e}"))? {
                                 output.push_str(suffix);
+                            }
+                        }
+                        Mutation::Merge { line, filter, patch } => {
+                            let kind = recipe["type"].as_str().unwrap();
+                            let row = Candidate {
+                                state: crate::recipes::filter::State::Original,
+                                original_id: &id, id: &output, json: &recipe,
+                                serializer: kind,
+                            };
+                            if filter.matches(&row, &roles).map_err(|e| format!("merge line {line}, {id}: {e}"))? {
+                                if let Some(original) = base.take() {
+                                    recipe = original;
+                                }
+                                // One Consumer invocation. Re-reading the components may fail
+                                // before a later merge can overwrite the offending field.
+                                let steps = patch.as_array().map(Vec::as_slice)
+                                    .unwrap_or_else(|| std::slice::from_ref(patch));
+                                for (i, step) in steps.iter().enumerate() {
+                                    let map = step.as_object().ok_or("expected merge object")?;
+                                    recipe.as_object_mut().unwrap().extend(map.clone());
+                                    crate::recipes::replacement::check_merge_step(&recipe, step)
+                                        .map_err(|e| format!("merge line {line}, {id}, step {}: {e}", i + 1))?;
+                                }
+                                changed = true;
                             }
                         }
                     }
@@ -307,32 +531,27 @@ impl OutputPlan {
             canonical = format!("minecraft:{raw}");
             &canonical
         };
+        let custom = |k: &str| self.active.ingredient(k);
         if self.active.0.contains_key(kind) {
-            let schema = self.active.schema(kind)?;
-            if !self.match_json && schema.raw_json_id(kind) { return Ok(false); }
-            return schema.matches_input(recipe, &|slot| replacement::matches_slot(slot, input, tags));
+            return self.active.match_component(kind, self.match_json, |schema| {
+                schema.matches_input(recipe, &|slot| replacement::matches_slot_with(slot, input, tags, &custom))
+            });
         }
-        match replacement::matches_input(kind, recipe, input, tags)? {
+        match replacement::matches_input_with(kind, recipe, input, tags, &custom)? {
             Some(hit) => Ok(hit),
             None if !self.match_json => Ok(false),
             None => Err(format!("missing schema or getIngredients for {kind}")),
         }
     }
 
-    fn matches(&self, kind: &str, recipe: &Value) -> Result<bool, String> {
-        let items = self.typed_outputs.get(kind).unwrap_or(&self.items);
+    fn matches(&self, kind: &str, recipe: &Value, items: &HashSet<String>, tags: &OutputTags<'_>) -> Result<bool, String> {
         if items.is_empty() { return Ok(false); }
         if self.active.0.contains_key(kind) {
-            let schema = self.active.schema(kind)?;
-            if !self.match_json && schema.raw_json_id(kind) { return Ok(false); }
-            return schema.matches_output(recipe, items);
+            return self.active.match_component(kind, self.match_json, |schema| schema.matches_output_with_tags(recipe, items, tags));
         }
         match kind {
             // KubeJS minecraft schemas: a single ItemStackComponent output.
-            "minecraft:crafting_shaped" | "minecraft:crafting_shapeless" |
-            "minecraft:smelting" | "minecraft:blasting" | "minecraft:smoking" |
-            "minecraft:campfire_cooking" | "minecraft:stonecutting" |
-            "minecraft:smithing_transform" => {}
+            _ if crate::recipes::replacement::output_stack(kind) => {}
             // The 1.21.1 special schemas have no OUTPUT keys. Horizon also
             // represents dyes, tipped arrows and shulker recoloring as data.
             // Its brewing rules were not RecipeManager recipes in 1.21.1.
@@ -363,6 +582,7 @@ fn typed_removal_uses_the_same_output_role_for_delegated_and_external_originals(
     use mod_api::serde_json::{from_slice, json};
     struct Machine;
     impl SchemaProvider for Machine {
+        fn raw_json_id(&self, serializer: &str) -> bool { serializer == "test:raw" }
         fn constructor(&self, _: &str, _: usize) -> Result<Option<&[&str]>, String> { Ok(None) }
         fn encode(&self, _: &SchemaCall) -> Result<Value, String> { unreachable!() }
         fn matches_output(&self, recipe: &Value, items: &HashSet<String>) -> Result<bool, String> {
@@ -373,7 +593,7 @@ fn typed_removal_uses_the_same_output_role_for_delegated_and_external_originals(
         owner: "test", serializer: "test:machine", schema: &Machine, originals: Vec::new,
     };
     let mut active = Active::default();
-    active.0.insert(OWNER.serializer, (&OWNER, None));
+    active.0.insert(OWNER.serializer, super::Selected { source: &OWNER, schema: OWNER.schema, dynamic: None });
     let table = active.table(None).unwrap();
     let rows = [
         ("addon:hit", json!({"type":"test:machine","product":"a:out"})),
@@ -393,6 +613,263 @@ fn typed_removal_uses_the_same_output_role_for_delegated_and_external_originals(
     let files = plan.resolve(rows.map(|(id, json)| (id.to_owned(), json))).unwrap();
     assert_eq!(from_slice::<Value>(&files[0].1).unwrap(),
         json!({"filters":[{"id":"addon:hit","remove":true}]}));
+
+    // A delegated raw codec observes its first decoded JSON for this original;
+    // the schema-backed machine reads the newly deserialized component.
+    static RAW: super::Provider = super::Provider {
+        owner: "test", serializer: "test:raw", schema: &Machine, originals: Vec::new,
+    };
+    active.0.insert(RAW.serializer, super::Selected { source: &RAW, schema: RAW.schema, dynamic: None });
+    let table = active.table(None).unwrap();
+    let merge = |patch| Mutation::Merge {
+        line: 1, filter: crate::recipes::filter::Filter::parse(&json!({"output":"a:out"}), &table).unwrap(), patch,
+    };
+    let ops = vec![merge(json!({"product":"a:new"})), merge(json!({"group":"cached"}))];
+    let plan = table.output_plan(Arc::default(), vec![], vec![], ops).unwrap();
+    let files = plan.resolve(["test:machine", "test:raw"].map(|kind|
+        (kind.to_owned(), json!({"type":kind,"product":"a:out"})))).unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(from_slice::<Value>(&files[0].1).unwrap().get("group").is_none());
+    assert_eq!(from_slice::<Value>(&files[1].1).unwrap()["group"], "cached");
+}
+
+#[test]
+fn fallback_owns_originals_while_enabled_schema_controls_matching() {
+    use super::{Provider as Owner, register, register_dynamic, register_fallback};
+    use crate::recipes::{SchemaCall, SchemaProvider};
+    use mod_api::serde_json::json;
+
+    struct Roles(&'static str, &'static str);
+    impl SchemaProvider for Roles {
+        fn constructor(&self, _: &str, _: usize) -> Result<Option<&[&str]>, String> { Ok(None) }
+        fn encode(&self, _: &SchemaCall) -> Result<Value, String> { unreachable!() }
+        fn raw_json_id(&self, _: &str) -> bool { self.0 == "ingredient" }
+        fn matches_input(&self, recipe: &Value, matches: &dyn Fn(&Value) -> Result<bool, String>)
+            -> Result<bool, String> {
+            matches(recipe.get(self.0).ok_or("missing input")?)
+        }
+        fn matches_output(&self, recipe: &Value, items: &HashSet<String>) -> Result<bool, String> {
+            Ok(items.contains(recipe[self.1].as_str().ok_or("missing output")?))
+        }
+    }
+    const KIND: &str = "test:dual";
+    static BASE: Owner = Owner {
+        owner: "base_test", serializer: KIND, schema: &Roles("ingredient", "result"),
+        originals: || vec![("test:original".into(), json!({
+            "type": KIND, "ingredient": "test:first", "result": "test:first",
+            "slot": "test:second", "product": "test:second"
+        }))],
+    };
+    static ADDON: Owner = Owner {
+        owner: "addon_test", serializer: KIND, schema: &Roles("slot", "product"),
+        originals: || panic!("addon must not republish the machine table"),
+    };
+    static OTHER: Owner = Owner { serializer: "test:reverse", originals: Vec::new, ..BASE };
+    static DYNAMIC: Owner = Owner { serializer: "test:reverse", originals: Vec::new, ..ADDON };
+    register_fallback(&BASE).unwrap();
+    register(&ADDON).unwrap();
+    register_fallback(&BASE).unwrap();
+    register(&ADDON).unwrap();
+    assert!(register(&BASE).is_err());
+    assert!(register_fallback(&ADDON).is_err());
+    register_dynamic(&DYNAMIC, |enabled| {
+        assert!(enabled("addon_test"));
+        Arc::new(Roles("slot", "byproduct"))
+    }).unwrap();
+    register_fallback(&OTHER).unwrap();
+    assert!(register(&DYNAMIC).is_err());
+
+    for addon in [false, true] {
+        let active = Active::for_enabled(&|id| id == BASE.owner || (addon && id == ADDON.owner));
+        let mut table = active.table(None).unwrap();
+        assert_eq!(table.rows.len(), 1);
+        let row = &table.rows["test:original"];
+        assert_eq!(table.raw_json_id(KIND), !addon);
+        let reverse = active.schema(OTHER.serializer).unwrap();
+        assert_eq!(reverse.matches_output(&json!({"byproduct":"test:x","result":"test:y"}),
+            &HashSet::from(["test:x".into()])).unwrap(), addon);
+        for match_json in [true, false] {
+            table.match_json = match_json;
+            table.check_removal(&json!({"output":"test:first"})).unwrap();
+            let plan = table.output_plan(Arc::default(), vec![], vec![], vec![]).unwrap();
+            for (item, expected) in [("test:first", !addon && match_json), ("test:second", addon)] {
+                assert_eq!(plan.matches_input(row, item, &Default::default()).unwrap(), expected);
+                assert_eq!(plan.matches(KIND, row, &HashSet::from([item.into()]), &unavailable_tag).unwrap(), expected);
+                let candidate = Candidate {
+                    original_id: "test:original", id: "test:original", json: row, serializer: KIND,
+                    state: crate::recipes::filter::State::Original,
+                };
+                assert_eq!(table.matches(&candidate, Role::Output, &HashSet::from([item.into()])).unwrap(),
+                    expected, "immediate output addon={addon} match_json={match_json} item={item}");
+                let input = table.matches(&candidate, Role::Input, &HashSet::from([item.into()]));
+                if !addon && !match_json {
+                    assert_eq!(input, Ok(false));
+                } else {
+                    assert_eq!(input.unwrap_err(), "ingredient matching requires the current recipe overlay");
+                }
+            }
+            if addon {
+                assert_eq!(plan.matches(KIND, &json!({"result":"test:first"}),
+                    &HashSet::from(["test:first".into()]), &unavailable_tag).unwrap_err(), "missing output");
+            }
+        }
+    }
+}
+
+#[test]
+fn ordered_output_tags_are_lazy_and_scoped_to_the_winning_layers() {
+    use crate::recipes::{SchemaCall, SchemaProvider, filter::State};
+    use mod_api::serde_json::json;
+    struct Tagged;
+    impl SchemaProvider for Tagged {
+        fn constructor(&self, _: &str, _: usize) -> Result<Option<&[&str]>, String> { Ok(None) }
+        fn encode(&self, _: &SchemaCall) -> Result<Value, String> { unreachable!() }
+        fn raw_json_id(&self, _: &str) -> bool { true }
+        fn matches_output_with_tags(&self, row: &Value, items: &HashSet<String>,
+            tags: &dyn Fn(&str) -> Result<Vec<String>, String>) -> Result<bool, String> {
+            let Some(tag) = row["tag"].as_str() else { return Ok(false) };
+            Ok(tags(tag)?.first().is_some_and(|id| items.contains(id)))
+        }
+    }
+    static SOURCE: super::Provider = super::Provider {
+        owner: "test", serializer: "test:tagged", schema: &Tagged, originals: Vec::new,
+    };
+    let mut active = Active::default();
+    active.0.insert(SOURCE.serializer, super::Selected { source: &SOURCE, schema: SOURCE.schema, dynamic: None });
+    let table = active.table(None).unwrap();
+    let row = json!({"type":SOURCE.serializer,"tag":"test:ores"});
+    let immediate = Candidate { original_id:"test:a", id:"test:a", json:&row,
+        serializer:SOURCE.serializer, state:State::Original };
+    assert!(table.matches(&immediate, Role::Output, &HashSet::from(["test:z".into()]))
+        .unwrap_err().contains("unavailable"));
+    table.check_removal(&json!({"output":"test:z"})).unwrap();
+    let plan = table.output_plan(Arc::default(), vec![], vec![], vec![]).unwrap();
+    let rows = [("test:a".into(), row.clone()), ("test:b".into(), row),
+        ("test:c".into(), json!({"type":SOURCE.serializer,"tag":"test:missing"}))];
+    assert!(plan.resolve(rows.clone()).unwrap_err().contains("unavailable"));
+    let order = [Arc::<str>::from("test:z"), Arc::from("test:a")];
+    let load_count = std::cell::Cell::new(0);
+    let mut layers = vec![("tags/item/test:ores".into(), vec![vec![1]])];
+    plan.apply_to_layers_with_tags(rows.clone(), None, |_| true, |_| {}, &mut layers, |_,_| Ok(()),
+        Some(&order), |files| {
+            assert_eq!(files[0].1, [vec![1]]);
+            load_count.set(load_count.get()+1);
+            Ok(std::collections::HashMap::from([("test:ores".into(),
+                HashSet::from(["test:a".into(), "test:z".into(), "test:absent".into()]))]))
+        }).unwrap();
+    assert_eq!(load_count.get(), 1);
+    assert_eq!(mod_api::serde_json::from_slice::<Value>(&layers[1].1[0]).unwrap(),
+        json!({"filters":[{"id":"test:a","remove":true},{"id":"test:b","remove":true}]}));
+    let mut next = Vec::new();
+    plan.apply_to_layers_with_tags(rows, Some(&Default::default()), |_| true, |_| {},
+        &mut next, |_,_| Ok(()), Some(&order), |_| panic!("reuse the edited input tags")).unwrap();
+    assert!(next.is_empty());
+    plan.apply_to_layers_with_tags([("test:d".into(), json!({"type":SOURCE.serializer}))], None,
+        |_| true, |_| {}, &mut next, |_,_| Ok(()), Some(&order), |_| panic!("no tag requested")).unwrap();
+    let mut explicit = json!({"type":"test:unknown_slots"});
+    assert!(Tagged.visit_item_outputs(&mut explicit, &mut |_| panic!("unsupported schema"))
+        .unwrap_err().contains("unsupported replaceOutput"));
+}
+
+#[test]
+fn schema_output_visits_follow_rule_order_and_preserve_non_outputs() {
+    use crate::recipes::{SchemaCall, SchemaProvider, OutputReplacement};
+    use mod_api::serde_json::json;
+    struct Slots;
+    impl SchemaProvider for Slots {
+        fn constructor(&self, _: &str, _: usize) -> Result<Option<&[&str]>, String> { Ok(None) }
+        fn encode(&self, _: &SchemaCall) -> Result<Value, String> { unreachable!() }
+        fn raw_json_id(&self, kind: &str) -> bool { kind == "test:raw_slots" }
+        fn visit_item_outputs(&self, recipe: &mut Value,
+            visit: &mut dyn FnMut(&mut Value) -> Result<(), String>) -> Result<(), String> {
+            for slot in recipe["products"].as_array_mut().ok_or("invalid products")? { visit(slot)?; }
+            Ok(())
+        }
+    }
+    static SOURCE: super::Provider = super::Provider {
+        owner: "test", serializer: "test:slots", schema: &Slots, originals: Vec::new,
+    };
+    let mut active = Active::default();
+    for kind in [SOURCE.serializer, "test:raw_slots"] {
+        active.0.insert(kind, super::Selected { source: &SOURCE, schema: SOURCE.schema, dynamic: None });
+    }
+    let rule = |from: &str, to: &str| OutputReplacement {
+        id:None, kind:None, from:from.into(), to:to.into(),
+    };
+    let mut excluded = rule("test:done", "test:bad");
+    excluded.id = Some("test:other".into());
+    let ops = vec![Mutation::ReplaceOutput(vec![rule("#test:ores", "test:middle"),
+        rule("test:middle", "test:done"), excluded])];
+    let plan = active.table(None).unwrap().output_plan(Arc::default(), vec![], vec![], ops).unwrap();
+    let tags = std::collections::HashMap::from([("test:ores".into(), HashSet::from(["test:ore".into()]))]);
+    let rows = [
+        ("test:one".into(), json!({"type":"test:slots","input":"test:ore","result":"test:ore",
+            "products":[{"id":"test:ore","count":3,"components":{"test:x":1}},"test:middle"]})),
+        ("test:two".into(), json!({"type":"test:raw_slots","result":"test:ore"})),
+    ];
+    let files = plan.resolve_with_registry(rows, Some(&tags), |_| true, |_| {}).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(mod_api::serde_json::from_slice::<Value>(&files[0].1).unwrap(),
+        json!({"type":"test:slots","input":"test:ore","result":"test:ore",
+            "_kubejs_changed_marker":{"source":"","line":0},
+            "products":[{"id":"test:done","count":3},{"id":"test:done"}]}));
+    let bad = [("test:bad".into(), json!({"type":"test:slots"}))];
+    assert!(plan.resolve_with_registry(bad, Some(&tags), |_| true, |_| {}).unwrap_err()
+        .contains("test:bad: invalid products"));
+}
+
+#[test]
+fn registered_input_rules_visit_only_declared_slots_in_order() {
+    use crate::recipes::{Edit, SchemaCall, SchemaProvider, compile_with_originals};
+    use mod_api::serde_json::{from_slice, json};
+    struct Slots;
+    impl SchemaProvider for Slots {
+        fn constructor(&self, _: &str, _: usize) -> Result<Option<&[&str]>, String> { Ok(None) }
+        fn encode(&self, _: &SchemaCall) -> Result<Value, String> { unreachable!() }
+        fn raw_json_id(&self, kind: &str) -> bool { kind == "test:raw_inputs" }
+        fn visit_item_inputs(&self, recipe: &mut Value,
+            visit: &mut dyn FnMut(&mut Value) -> Result<(), String>) -> Result<(), String> {
+            for slot in recipe["slots"].as_array_mut().ok_or("invalid slots")? { visit(slot)?; }
+            Ok(())
+        }
+    }
+    static SOURCE: super::Provider = super::Provider {
+        owner: "input_test", serializer: "test:inputs", schema: &Slots, originals: Vec::new,
+    };
+    static RAW: super::Provider = super::Provider {
+        owner: "input_test", serializer: "test:raw_inputs", schema: &Slots, originals: Vec::new,
+    };
+    super::register(&SOURCE).unwrap();
+    super::register_fallback(&RAW).unwrap();
+    let active = Active::for_enabled(&|owner| owner == "input_test");
+    let source = r#"ServerEvents.recipes(e => {
+        e.replaceInput({type:'test:inputs'}, '#test:ores', 'test:middle');
+        e.replaceInput({type:'test:inputs', id:'test:one'}, 'test:middle', '#test:end');
+        e.replaceInput('test:raw', 'test:ore', 'test:bad');
+    })"#;
+    let rules = compile_with_originals(source, &[], &()).unwrap().into_iter().map(|edit| {
+        let Edit::ReplaceInput(rule) = edit else { panic!("unexpected edit") };
+        rule
+    }).collect();
+    let plan = active.table(None).unwrap().output_plan(Arc::default(), vec![], vec![],
+        vec![Mutation::Replace(rules)]).unwrap();
+    let tags = std::collections::HashMap::from([
+        ("test:ores".into(), HashSet::from(["test:ore".into()])),
+        ("test:slot".into(), HashSet::from(["test:ore".into()])),
+    ]);
+    let rows = [
+        ("test:one".into(), json!({"type":"test:inputs","result":"test:ore","input":"test:ore",
+            "slots":[{"tag":"test:slot"},["test:x","test:ore"],{"item":"test:other"}]})),
+        ("test:two".into(), json!({"type":"test:inputs","slots":[{"item":"test:middle"}]})),
+        ("test:raw".into(), json!({"type":"test:raw_inputs","input":"test:ore"})),
+    ];
+    let files = plan.resolve_with_registry(rows, Some(&tags), |_| true, |_| {}).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(from_slice::<Value>(&files[0].1).unwrap(), json!({
+        "type":"test:inputs","result":"test:ore","input":"test:ore",
+        "slots":["#test:end","#test:end",{"item":"test:other"}],
+        "_kubejs_changed_marker":{"source":"","line":0}
+    }));
 }
 
 #[test]

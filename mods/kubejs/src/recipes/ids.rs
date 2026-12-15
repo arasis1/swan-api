@@ -37,6 +37,7 @@ impl ProviderIdCounters {
 
 /// Construct once at beforeScriptsLoaded and share across all scripts in that reload.
 pub struct ServerRecipeIds {
+    outputs_edited: bool,
     globals: std::sync::Arc<super::arrays::Bindings>,
     taken: Option<HashSet<String>>,
     counters: ProviderIdCounters,
@@ -50,6 +51,7 @@ impl ServerRecipeIds {
     pub fn delegated_only() -> Self {
         Self {
             taken: None, counters: ProviderIdCounters::default(), generated: HashSet::new(),
+            outputs_edited: false,
             ignore_custom: false, globals: Default::default(),
         }
     }
@@ -160,13 +162,15 @@ impl ServerRecipeIds {
             return Err(Error { line: 1, message: "original outside server recipe snapshot".into() });
         }
         let mut allocation = Allocation {
+            outputs_edited: self.outputs_edited,
             server: self, pending: HashSet::new(), counters: self.counters.clone(), source_line: &source_line,
         };
         cursor.globals = self.globals.clone();
         let edits = remove::resolve(&mut cursor, originals, filters, Some(schemas), info, Some(&mut allocation))?;
         // Only takeId reserves names. Keep the entire addition queue until
         // applyChanges, including repeated explicit IDs across callbacks.
-        let Allocation { pending, counters, .. } = allocation;
+        let Allocation { pending, counters, outputs_edited, .. } = allocation;
+        self.outputs_edited = outputs_edited;
         self.counters = counters;
         self.globals = cursor.globals;
         self.generated.extend(pending);
@@ -175,6 +179,7 @@ impl ServerRecipeIds {
 }
 
 pub(super) struct Allocation<'a> {
+    pub(super) outputs_edited: bool,
     server: &'a ServerRecipeIds,
     counters: ProviderIdCounters,
     pending: HashSet<String>,

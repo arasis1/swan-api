@@ -14,27 +14,63 @@ pub struct Listener {
     pub compile: fn(&str, &str, &Globals, &Function) -> Option<Result<Program, String>>,
 }
 
-static LISTENERS: Mutex<Vec<&'static Listener>> = Mutex::new(Vec::new());
+/// A listener that resolves plugin globals in the same context as the script.
+pub struct BoundListener {
+    pub owner: &'static str,
+    pub compile: fn(&str, &str, &Globals, &Function, &crate::bindings::BindingRegistry)
+        -> Option<Result<Program, String>>,
+}
 
-impl Listener {
-    pub fn register(&'static self) {
+#[derive(Clone, Copy)]
+pub(crate) enum Compiler {
+    Plain(&'static Listener),
+    Bound(&'static BoundListener),
+}
+
+static LISTENERS: Mutex<Vec<Compiler>> = Mutex::new(Vec::new());
+
+impl Compiler {
+    fn owner(self) -> &'static str {
+        match self {
+            Self::Plain(l) => l.owner,
+            Self::Bound(l) => l.owner,
+        }
+    }
+
+    fn same(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Plain(a), Self::Plain(b)) => std::ptr::eq(a, b),
+            (Self::Bound(a), Self::Bound(b)) => std::ptr::eq(a, b),
+            _ => false,
+        }
+    }
+
+    fn register(self) {
         let mut all = LISTENERS.lock().unwrap_or_else(|p| p.into_inner());
-        if !all.iter().any(|other| std::ptr::eq(*other, self)) {
+        if !all.iter().any(|other| other.same(self)) {
             all.push(self);
         }
     }
+
+    fn current(self) -> Vec<Program> {
+        crate::level_calls::callbacks().iter()
+            .filter(|(owner, _)| owner.same(self))
+            .map(|(_, program)| program.clone()).collect()
+    }
 }
 
-pub(crate) type Callbacks = Arc<[(&'static Listener, Program)]>;
+pub(crate) type Callbacks = Arc<[(Compiler, Program)]>;
 
 /// Capture the committed programs for one dispatch, without holding the
 /// publication lock while invoking the consumer or scheduling delayed work.
 impl Listener {
-    pub fn current(&'static self) -> Vec<Program> {
-        crate::level_calls::callbacks().iter()
-            .filter(|(owner, _)| std::ptr::eq(*owner, self))
-            .map(|(_, program)| program.clone()).collect()
-    }
+    pub fn register(&'static self) { Compiler::Plain(self).register(); }
+    pub fn current(&'static self) -> Vec<Program> { Compiler::Plain(self).current() }
+}
+
+impl BoundListener {
+    pub fn register(&'static self) { Compiler::Bound(self).register(); }
+    pub fn current(&'static self) -> Vec<Program> { Compiler::Bound(self).current() }
 }
 
 pub struct Event {
@@ -47,19 +83,21 @@ static EVENTS: Mutex<BTreeMap<&'static str, &'static Event>> = Mutex::new(BTreeM
 
 // Event builders publish their exact names. Listener compilers instead claim
 // individual callbacks by path and name with Some, after globals are complete.
-#[derive(Default)]
 pub(crate) struct Routes {
+    pub bindings: crate::bindings::BindingRegistry,
+    pub native: crate::native_events::Routes,
     pub events: HashSet<&'static str>,
-    pub listeners: bool,
+    pub listeners: Vec<Compiler>,
 }
 
-pub(crate) fn routes(loaded: Option<&HashSet<String>>) -> Routes {
-    let Some(loaded) = loaded else { return Routes::default() };
+pub(crate) fn routes(loaded: Option<&HashSet<String>>, order: &[String]) -> Routes {
+    let bindings = crate::bindings::BindingRegistry::new(crate::ScriptKind::Server, order);
+    let enabled = |id: &str| loaded.is_some_and(|ids| ids.contains(id));
     let events = EVENTS.lock().unwrap_or_else(|p| p.into_inner()).values()
-        .filter(|event| loaded.contains(event.owner)).map(|event| event.name).collect();
+        .filter(|event| enabled(event.owner)).map(|event| event.name).collect();
     let listeners = LISTENERS.lock().unwrap_or_else(|p| p.into_inner()).iter()
-        .any(|listener| loaded.contains(listener.owner));
-    Routes { events, listeners }
+        .filter(|listener| enabled(listener.owner())).copied().collect();
+    Routes { bindings, events, listeners, native: crate::native_events::routes(loaded) }
 }
 
 impl Event {
@@ -81,7 +119,7 @@ impl Event {
 #[derive(Default)]
 pub(crate) struct Pending {
     batches: Vec<Batch>,
-    callbacks: Vec<(&'static Listener, Program)>,
+    callbacks: Vec<(Compiler, Program)>,
 }
 
 struct Batch {
@@ -92,12 +130,15 @@ struct Batch {
 
 impl Pending {
     pub fn listener(&mut self, name: &str, callback: &Function, globals: &Globals,
-        loaded: Option<&HashSet<String>>, path: &str, line: usize) -> Result<bool, String>
+        routes: &Routes, path: &str, line: usize) -> Result<bool, String>
     {
-        let listeners = LISTENERS.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let mut matched = None;
-        for listener in listeners.into_iter().filter(|l| loaded.is_some_and(|mods| mods.contains(l.owner))) {
-            let Some(result) = (listener.compile)(path, name, globals, callback) else { continue };
+        for &listener in &routes.listeners {
+            let result = match listener {
+                Compiler::Plain(l) => (l.compile)(path, name, globals, callback),
+                Compiler::Bound(l) => (l.compile)(path, name, globals, callback, &routes.bindings),
+            };
+            let Some(result) = result else { continue };
             if matched.is_some() {
                 return Err(format!("{path}:{line}: ambiguous server event {name}"));
             }
@@ -110,12 +151,11 @@ impl Pending {
     }
 
     pub fn append(&mut self, name: &str, callback: &Function, globals: &Globals,
-        loaded: Option<&HashSet<String>>, path: &str, line: usize) -> Result<(), String>
+        routes: &Routes, path: &str, line: usize) -> Result<(), String>
     {
         let event = EVENTS.lock().unwrap_or_else(|p| p.into_inner()).get(name).copied();
-        let enabled = |owner: &str| loaded.is_some_and(|mods| mods.contains(owner));
-        let Some(event) = event.filter(|e| enabled(e.owner)) else {
-            if !self.listener(name, callback, globals, loaded, path, line)? {
+        let Some(event) = event.filter(|e| routes.events.contains(e.name)) else {
+            if !self.listener(name, callback, globals, routes, path, line)? {
                 return Err(format!("{path}:{line}: unbound server event {name}"));
             }
             return Ok(());

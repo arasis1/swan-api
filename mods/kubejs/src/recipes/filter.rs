@@ -155,6 +155,10 @@ impl<M> Filter<M> {
         }
     }
 
+    pub(crate) fn any_component(&self, predicate: impl Fn(Role, &M) -> bool) -> bool {
+        self.0.any_component(&predicate)
+    }
+
     pub fn parse(value: &Value, provider: &impl Provider<Selector = M>) -> Result<Self, String> {
         Test::wrap(value, provider).map(Self)
     }
@@ -290,5 +294,19 @@ impl<M> Test<M> {
             Self::Component(role, selector) => provider.matches(r, *role, selector)
                 .map_err(|e| format!("{} {role:?}: {e}", r.id))?,
         })
+    }
+
+    fn any_component(&self, predicate: &impl Fn(Role, &M) -> bool) -> bool {
+        match self {
+            Self::All(list) | Self::Any(list) => list.iter().any(|part| part.any_component(predicate)),
+            Self::Not(part) => part.any_component(predicate),
+            Self::Component(role, selector) => predicate(*role, selector),
+            Self::Constant(_)
+            | Self::Id(_)
+            | Self::Pattern(_)
+            | Self::Serializer(_)
+            | Self::Group(_)
+            | Self::Namespace(_) => false,
+        }
     }
 }

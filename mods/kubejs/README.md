@@ -8,11 +8,11 @@
 
 ### Supported Capabilities
 
-- Static JavaScript lexer, parser, local/global evaluation, function declarations, array/object iteration, and pure helper evaluation (`src/recipes/`)
-- Recipe addition, removal (`event.remove`), replacement, output filters, custom recipe schemas, and cooking/crafting builders
-- Item & block tag editing and server reload layering
-- Startup fluid registrations and item property/name modifications
-- Game stages, persistent data codec, chest menu helpers, and remote stage visibility
+- Static JavaScript lexer, parser, callback runtime, local/global evaluation, function declarations, array/object iteration, and pure helper evaluation (`src/recipes/`)
+- Recipe addition, removal (`event.remove`), replacement, output filters, custom recipe schemas, generic `recipe_providers` & `IngredientProvider` traits, and cooking/crafting builders
+- Item, block, fluid, and custom registry tag editing with server reload layering
+- Startup block, item, and fluid registrations (`startup_blocks`, `startup_items`, `startup_fluids`) and item property/name language overlays (`item-name-languages`)
+- Server/client script bindings, event priority ordering, game stages, persistent data codec, chest menu helpers, and remote stage visibility
 - Optional JEI viewer integration (`--features jei`)
 
 ## License

@@ -11,6 +11,22 @@ mod tests;
 pub struct Globals(pub(super) Arc<super::arrays::Bindings>);
 
 impl Globals {
+    /// Resolve a captured class alias, a registered static field on it, or
+    /// a captured field alias. No string or numeric literal grants a handle.
+    pub fn native_handle<T: std::any::Any>(&self, path: &[&str]) -> Result<&T, String> {
+        let (name, rest) = path.split_first().ok_or("empty native handle path")?;
+        let Element::Native(class, field) = self.find(&[name])? else {
+            return Err(format!("{name} is not a native handle"));
+        };
+        let key = match rest {
+            [] => field.as_deref(),
+            [key] if field.is_none() => Some(*key),
+            _ => return Err(format!("unsupported native path {}", path.join("."))),
+        };
+        class.resolve(key)?.downcast_ref()
+            .ok_or_else(|| format!("native handle type mismatch at {}", path.join(".")))
+    }
+
     /// Evaluate fixed startup assignments in source order. Only commit this
     /// file once every statement is understood. The caller owns script order.
     pub fn load_startup(&mut self, source: &str) -> Result<(), Error> {
@@ -220,7 +236,8 @@ impl Cursor<'_> {
                         self.parts(&[".", "tags", "("])?;
                         let registration = self.tag_registration()?;
                         self.statement_end()?;
-                        tags.push(super::listeners::Binding { start, line, registration });
+                        tags.push(super::listeners::Binding { start, line, registration,
+                            native_priority: Default::default(), uses_java: false });
                         continue;
                     }
                     if !matches!(self.globals.get(&list), Some(Element::Array(_))) {

@@ -46,7 +46,9 @@ pub(super) enum Call {
     Schema(schema::Invocation),
     Remove { line: usize, value: mod_api::serde_json::Value },
     Rename { line: usize, filter: mod_api::serde_json::Value, suffix: String },
+    Merge { line: usize, filter: mod_api::serde_json::Value, patches: Vec<mod_api::serde_json::Value> },
     ReplaceInput(InputReplacement),
+    ReplaceOutput(OutputReplacement),
 }
 
 #[derive(Default)]
@@ -99,7 +101,9 @@ impl Cursor<'_> {
             Call::Schema(call) => Err(call.no_provider()),
             Call::Remove { line, .. } => Err(Error { line, message: "remove requires original recipes".into() }),
             Call::Rename { .. } => unreachable!("calls(false) rejects findRecipes"),
+            Call::Merge { .. } => unreachable!("calls(false) rejects merge callbacks"),
             Call::ReplaceInput(_) => unreachable!("calls(false) rejects replaceInput"),
+            Call::ReplaceOutput(_) => unreachable!("calls(false) rejects replaceOutput"),
         }).collect()
     }
 
@@ -532,11 +536,6 @@ impl Cursor<'_> {
         });
         out.member_depth -= 1;
         result
-    }
-
-    pub(super) fn each_member_row(&mut self, receiver: &str, arrays: &Arrays, name: &str,
-        visit: impl FnMut(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
-        self.member_loop(receiver, arrays, name, false, visit)
     }
 
     // A resolved, empty startup or tag list produces zero side effects.
@@ -1081,28 +1080,42 @@ impl Cursor<'_> {
         self.expect("(")?;
         self.skip()?;
         let object_line = self.line();
-        if matches!(method.as_str(), "remove" | "replaceInput" | "findRecipes") {
+        if matches!(method.as_str(), "remove" | "replaceInput" | "replaceOutput" | "findRecipes" | "forEachRecipe") {
             if !out.allow_remove {
                 return Err(Error { line, message: format!("{method} requires original recipes") });
             }
             let (value, bytes) = self.filter_value(arrays)?;
-            if method == "findRecipes" {
+            if matches!(method.as_str(), "findRecipes" | "forEachRecipe") {
+                let find = method == "findRecipes";
+                if find {
+                    self.eat(",")?;
+                    self.parts(&[")", ".", "forEach", "("])?;
+                } else {
+                    self.expect(",")?;
+                }
+                let (call, extra_bytes) = self.original_callback(line, value, find)?;
                 self.eat(",")?;
                 self.expect(")")?;
-                let suffix = self.rename_suffix()?;
                 self.statement_end()?;
-                out.account(self, bytes + suffix.len())?;
-                out.calls.push(Call::Rename { line, filter: value, suffix });
+                out.account(self, bytes + extra_bytes)?;
+                out.calls.push(call);
                 return Ok(());
             }
-            let (call, bytes) = if method == "replaceInput" {
+            let (call, bytes) = if matches!(method.as_str(), "replaceInput" | "replaceOutput") {
                 self.expect(",")?;
                 let from = self.text_expression()?;
                 self.expect(",")?;
                 let to = self.text_expression()?;
-                let rule = InputReplacement::parse(&value, &from, &to).map_err(|message| Error { line, message })?;
-                let bytes = bytes + rule.from.len() + rule.to.len();
-                (Call::ReplaceInput(rule), bytes)
+                let error = |message| Error { line, message };
+                if method == "replaceInput" {
+                    let rule = InputReplacement::parse(&value, &from, &to).map_err(error)?;
+                    let bytes = bytes + rule.from.len() + rule.to.len();
+                    (Call::ReplaceInput(rule), bytes)
+                } else {
+                    let rule = OutputReplacement::parse(&value, &from, &to).map_err(error)?;
+                    let bytes = bytes + rule.from.len() + rule.to.len();
+                    (Call::ReplaceOutput(rule), bytes)
+                }
             } else {
                 (Call::Remove { line, value }, bytes)
             };
@@ -1172,20 +1185,67 @@ impl Cursor<'_> {
         Ok(())
     }
 
-    fn rename_suffix(&mut self) -> Result<String, Error> {
-        self.expect(".")?;
-        self.expect("forEach")?;
-        self.expect("(")?;
+    fn original_callback(&mut self, line: usize, filter: mod_api::serde_json::Value, allow_rename: bool)
+        -> Result<(Call, usize), Error>
+    {
         let recipe = self.callback_receiver()?;
         self.expect("{")?;
-        for method in ["id", "getId"] {
-            if self.ident()? != recipe {
-                return Err(self.error("expected recipe callback parameter"));
-            }
-            self.expect(".")?;
-            self.expect(method)?;
-            self.expect("(")?;
+        if self.ident()? != recipe {
+            return Err(self.error("expected recipe callback parameter"));
         }
+        self.expect(".")?;
+        let method = self.ident()?;
+        match method.as_str() {
+            "id" if allow_rename => {
+                let suffix = self.rename_id_suffix(&recipe)?;
+                let len = suffix.len();
+                self.statement_end()?;
+                self.expect("}")?;
+                Ok((Call::Rename { line, filter, suffix }, len))
+            }
+            "merge" => {
+                let mut patches = Vec::new();
+                let mut bytes = 0usize;
+                loop {
+                    self.expect("(")?;
+                    let mut json = String::new();
+                    self.literal_value(&mut json, 0, super::literal::Mode::Merge)?;
+                    self.eat(",")?;
+                    self.expect(")")?;
+                    bytes = bytes.checked_add(json.len()).filter(|&n| n <= 16 * 1024 * 1024)
+                        .ok_or_else(|| self.error("recipe expansion limit exceeded"))?;
+                    let patch = mod_api::serde_json::from_str(&json)
+                        .map_err(|e| self.error(format!("invalid merge patch: {e}")))?;
+                    patches.push(patch);
+                    let end = self.pos;
+                    if !self.eat(".")? {
+                        // Restore skipped comments/newlines for automatic semicolon insertion.
+                        self.pos = end;
+                        self.statement_end()?;
+                        if self.eat("}")? { break; }
+                        if self.ident()? != recipe {
+                            return Err(self.error("expected recipe callback parameter"));
+                        }
+                        self.expect(".")?;
+                    }
+                    if self.ident()? != "merge" {
+                        return Err(self.error("expected recipe merge"));
+                    }
+                }
+                Ok((Call::Merge { line, filter, patches }, bytes))
+            }
+            _ => Err(self.error(format!("unsupported recipe callback method .{method}"))),
+        }
+    }
+
+    fn rename_id_suffix(&mut self, recipe: &str) -> Result<String, Error> {
+        self.expect("(")?;
+        if self.ident()? != recipe {
+            return Err(self.error("expected recipe callback parameter"));
+        }
+        self.expect(".")?;
+        self.expect("getId")?;
+        self.expect("(")?;
         self.expect(")")?;
         self.expect("+")?;
         self.skip()?;
@@ -1193,9 +1253,6 @@ impl Cursor<'_> {
             return Err(self.error("expected literal recipe ID suffix"));
         }
         let suffix = self.string()?;
-        self.expect(")")?;
-        self.statement_end()?;
-        self.expect("}")?;
         self.expect(")")?;
         Ok(suffix)
     }
@@ -1373,6 +1430,86 @@ mod tests {
     }
 
     #[test]
+    fn merge_callbacks_compile_with_originals_for_id_filter_and_preserve_order() {
+        let source = r#"ServerEvents.recipes($ev => {
+            $ev.forEachRecipe({ id: 'a:one' }, (r) => { r.merge({ cookingtime: 100, ok: true, nested: { k: 'v' }, arr: [1, -2, 0.5, null] }); });
+            $ev.findRecipes({ id: 'a:two' }).forEach(function(row) { row.merge({ 'custom': 'x' }) });
+            $ev.remove({ id: 'a:old' });
+        })"#;
+        let edits = compile_with_originals(source, &[], &()).unwrap();
+        let [
+            Edit::Merge { line: 2, filter: first_filter, patch: first_patch },
+            Edit::Merge { line: 3, filter: second_filter, patch: second_patch },
+            Edit::Remove { .. },
+        ] = edits.as_slice() else { panic!("{edits:?}") };
+        assert_eq!(first_filter["id"], "a:one");
+        assert_eq!(first_patch["cookingtime"], 100);
+        assert_eq!(first_patch["ok"], true);
+        assert_eq!(first_patch["nested"]["k"], "v");
+        assert_eq!(first_patch["arr"][0], 1);
+        assert_eq!(first_patch["arr"][1], -2);
+        assert_eq!(first_patch["arr"][2], 0.5);
+        assert!(first_patch["arr"][3].is_null());
+        assert_eq!(second_filter["id"], "a:two");
+        assert_eq!(second_patch["custom"], "x");
+        assert_eq!(compile(source).unwrap_err().line, 2);
+    }
+
+    #[test]
+    fn merge_callbacks_reject_wrong_receiver_and_unsupported_body_without_prefix() {
+        let by_pattern = "ServerEvents.recipes(e=>{e.forEachRecipe(/a:b/, r=>{r.merge({a:1})})})";
+        assert!(matches!(compile_with_originals(by_pattern, &[], &()).unwrap().as_slice(), [Edit::Merge { .. }]));
+        for bad in [
+            "$r.forEachRecipe({input:'a:b'}, r => { r.merge({a:1}); });",
+            "$r.forEachRecipe({unknown:'a:b'}, r => { r.merge({a:1}); });",
+            "$r.forEachRecipe({id:'a:one'}, r => { other.merge({a:1}); });",
+            "$r.forEachRecipe({id:'a:one'}, r => { $r.merge({a:1}); });",
+            "$r.findRecipes({id:'a:one'}).forEach(r => { r2.merge({a:1}); });",
+            "$r.forEachRecipe({id:'a:one'}, r => { r.merge({type:'a:b'}); });",
+            "$r.findRecipes({id:'a:one'}).forEach(r => { r.merge({'type':'a:b'}); });",
+            "$r.forEachRecipe({id:'a:one'}, r => { r.merge({a:1}); other.merge({b:2}); });",
+            "$r.forEachRecipe({id:'a:one'}, r => { r.merge({a:1}) r.merge({b:2}); });",
+            "$r.forEachRecipe({id:'a:one'}, r => { r.merge({a:1}).merge({pattern: /x/}); });",
+            "$r.forEachRecipe({id:'a:one'}, r => { r.merge({a:1}).merge({b:x}).merge({b:2}); });",
+            "$r.forEachRecipe({id:'a:one'}, r => { r.merge({a:1}); r.merge([1]); });",
+            "$r.findRecipes({id:'a:one'}).forEach(r => { r.merge({a:1}).merge({type:'a:b'}).merge({a:2}); });",
+            "$r.findRecipes({id:'a:one'}).forEach(r => { r.merge({a:1}); r.id(r.getId()+'_x'); });",
+            "$r.forEachRecipe({id:'a:one'}, r => { r.remove(); });",
+            "$r.forEachRecipe({id:'a:one'}, r => { r.id(r.getId()+'_x'); });",
+            "$r.forEachRecipe({id:'a:one'}, r => { r.merge({a:x}); });",
+            "$r.forEachRecipe({id:'a:one'}, r => { r.merge({a:1+2}); });",
+            "$r.forEachRecipe({id:'a:one'}, r => { r.merge({pattern: /x/}); });",
+            "$r.forEachRecipe({id:'a:one'}, r => { r.merge([1]); });",
+            "$r.forEachRecipe({id:'a:one'}, r => r.merge({a:1}));",
+            "$r.forEachRecipe({id:'a:one'}, r => { r.merge({a:1}).id('a:x'); });",
+        ] {
+            let source = format!("{FIRST};\n{bad}}});");
+            assert_eq!(compile_with_originals(&source, &[], &()).unwrap_err().line, 3, "{bad}");
+        }
+        let source = "ServerEvents.recipes(e=>{\n e.findRecipes({id:'a:one'}).forEach(r=>{r.merge({a:1})});\n})";
+        assert_eq!(compile(source).unwrap_err().line, 2);
+    }
+
+    #[test]
+    fn merge_charges_one_call_and_filter_and_patch_bytes() {
+        let bytes = r#"{"id":"a:b"}"#.len() + 3 * r#"{"n":1}"#.len();
+        for src in [
+            ".forEachRecipe({id:'a:b'},r=>{r.merge({n:1}).merge({n:2});r.merge({n:3})})",
+            ".findRecipes({id:'a:b'}).forEach(r=>{r.merge({n:1});r.merge({n:2}).merge({n:3})})",
+        ] {
+            for (expanded, used, ok) in [(4095, 0, true), (4096, 0, false), (0, 1, false)] {
+                let mut out = Output {
+                    allow_remove: true, expanded, bytes: 16 * 1024 * 1024 - bytes + used,
+                    ..Output::default()
+                };
+                let result = Cursor::new(src).recipe_call(1, "e", &Arrays::default(), &mut out);
+                assert_eq!(result.is_ok(), ok, "{src}");
+                assert_eq!(out.calls.len(), usize::from(ok), "{src}");
+            }
+        }
+    }
+
+    #[test]
     fn replace_input_preserves_edit_order_and_qualifies_ids() {
         let source = r##"ServerEvents.recipes((event) => {
             event.replaceInput({type: "minecraft:crafting_shaped"},
@@ -1417,6 +1554,48 @@ mod tests {
     }
 
     #[test]
+    fn replace_output_preserves_mixed_edit_order_and_guard() {
+        let source = r#"ServerEvents.recipes((event) => {
+            event.replaceOutput({type: "minecraft:crafting_shaped"},
+                "minecraft:iron_ingot", "minecraft:gold_ingot");
+            event.replaceInput({type: "minecraft:crafting_shapeless"},
+                "minecraft:stick", "minecraft:blaze_rod");
+            event.remove({id: "example:old"});
+            event.custom({type: "example:test"}).id("example:new");
+            event.replaceOutput({id: "example:target"},
+                "example:old_out", "example:new_out",);
+        });"#;
+        let edits = compile_with_originals(source, &[], &()).unwrap();
+        let [
+            Edit::ReplaceOutput(first),
+            Edit::ReplaceInput(input),
+            Edit::Remove { .. },
+            Edit::Add(_),
+            Edit::ReplaceOutput(last),
+        ] = edits.as_slice() else { panic!("{edits:?}") };
+        assert_eq!(first, &OutputReplacement {
+            kind: Some("minecraft:crafting_shaped".into()), id: None,
+            from: "minecraft:iron_ingot".into(),
+            to: "minecraft:gold_ingot".into(),
+        });
+        assert_eq!(input, &InputReplacement {
+            kind: Some("minecraft:crafting_shapeless".into()), id: None,
+            from: "minecraft:stick".into(),
+            to: "minecraft:blaze_rod".into(),
+        });
+        assert_eq!(last, &OutputReplacement {
+            kind: None, id: Some("example:target".into()),
+            from: "example:old_out".into(),
+            to: "example:new_out".into(),
+        });
+        assert_eq!(compile(source).unwrap_err().line, 2);
+        let extra_arg = format!(
+            "{FIRST};\n$r.replaceOutput({{type:'minecraft:crafting_shaped'}}, 'minecraft:iron_ingot', 'minecraft:gold_ingot', {{exact:true}});}});"
+        );
+        assert_eq!(compile_with_originals(&extra_arg, &[], &()).unwrap_err().line, 3);
+    }
+
+    #[test]
     fn callback_arrays_shadow_only_the_inherited_list() {
         for kind in ["var", "let", "const"] {
             let source = format!(r#"const rows = ['outer'];
@@ -1442,9 +1621,9 @@ mod tests {
         let source = r#"ServerEvents.recipes((event) => {
             var colors = ['white', 'light_gray',]
             for (let color of colors) {
-                event.shaped(Item.of(`chisel:glassdyed_${color}/bubble`, 8),
+                event.shaped(Item.of(`example:glassdyed_${color}/bubble`, 8),
                     ['GGG','GGG','GGD'], {G:`minecraft:${color}_stained_glass`, D:`#c:dyes/${color}`})
-                    .id(`ftb:chisel_modern/${color}_bubble_glass`);
+                    .id(`example:mod_a/${color}_bubble_glass`);
                 event.custom({type:'a:b'}).id(`a:${color}`)
             }
             event.custom({type:'a:b'}).id('a:end')
@@ -1452,9 +1631,9 @@ mod tests {
         let recipes = compile(source).unwrap();
         let rows: Vec<_> = recipes.iter().map(|r| (r.id.as_str(), r.line)).collect();
         assert_eq!(rows, [
-            ("ftb:chisel_modern/white_bubble_glass", 4),
+            ("example:mod_a/white_bubble_glass", 4),
             ("a:white", 7),
-            ("ftb:chisel_modern/light_gray_bubble_glass", 4),
+            ("example:mod_a/light_gray_bubble_glass", 4),
             ("a:light_gray", 7),
             ("a:end", 9),
         ]);

@@ -4,11 +4,47 @@ use crate::recipes::Globals;
 use mod_api::serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
+use std::sync::{LazyLock, Mutex};
+
+/// Publish a prepared replacement once, when the target receives its actual defaults.
+pub type ItemModificationAction = Box<dyn FnOnce() + Send>;
+type Prepare = fn(&str, &str) -> Result<ItemModificationAction, String>;
+
+#[derive(Default)]
+struct Operations {
+    methods: HashMap<&'static str, Prepare>,
+    sealed: bool,
+}
+
+fn builtin(name: &str) -> bool {
+    matches!(name, "setMaxDamage" | "setMaxStackSize" | "setDamage" | "setRepairCost" | "setFood" | "setNameKey")
+}
+
+impl Operations {
+    fn register(&mut self, name: &'static str, prepare: Prepare) -> Result<(), String> {
+        if self.sealed { return Err(format!("late ItemModifications operation {name}")); }
+        if name.is_empty() || builtin(name) || self.methods.contains_key(name) {
+            return Err(format!("invalid or duplicate ItemModifications operation {name}"));
+        }
+        self.methods.insert(name, prepare);
+        Ok(())
+    }
+}
+
+static OPERATIONS: LazyLock<Mutex<Operations>> = LazyLock::new(Default::default);
+
+/// Register during Hooks::register. Preparation receives the normalized item ID and
+/// the original argument text, without the outer parentheses. It must have no side
+/// effects. Only the last successful replacement per method and item is published.
+pub fn register_item_modification_operation(name: &'static str, prepare: Prepare) -> Result<(), String> {
+    OPERATIONS.lock().unwrap().register(name, prepare)
+}
+
 #[derive(Default)]
 pub(super) struct Changes(HashMap<String, Vec<Edit>>);
 
-#[derive(Clone, Debug)]
 enum Edit {
+    Replacement(&'static str, Mutex<Option<ItemModificationAction>>),
     NameKey(String),
     Int(&'static str, i32),
     Food(i32, f32),
@@ -36,6 +72,10 @@ impl Changes {
         for edit in edits {
             match *edit {
                 Edit::NameKey(_) => continue,
+                Edit::Replacement(_, ref pending) => {
+                    let action = pending.lock().unwrap().take();
+                    if let Some(publish) = action { publish(); }
+                }
                 Edit::Int(key, n) => {
                     // ItemMixin.kjs$overrideComponent validates before replacing the map.
                     let conflict = match key {
@@ -71,6 +111,7 @@ impl Changes {
 // callbacks resolve after the last startup script has run.
 pub(super) struct Listener<'a> {
     location: &'a str,
+    source: &'a str,
     locals: Locals<'a>,
     callbacks: Vec<(&'a str, Vec<&'a str>)>,
 }
@@ -102,6 +143,13 @@ pub(super) fn register<'a>(location: &'a str, source: &'a str, globals: &mut Glo
                 let value = c.value(globals, &locals)?;
                 globals.load_startup(&format!("global.{key} = {value};")).map_err(|e| e.message.to_string())?;
             }
+            // The item registry pass owns these callbacks even when both
+            // startup events occur in one file. Never run the builder twice.
+            "StartupEvents" => {
+                c.expect(".")?;
+                c.expect("registry")?;
+                c.group("(", ")")?;
+            }
             "ItemEvents" => {
                 c.expect(".")?;
                 c.expect("modification")?;
@@ -113,20 +161,72 @@ pub(super) fn register<'a>(location: &'a str, source: &'a str, globals: &mut Glo
         }
         c.eat(";");
     }
-    Ok(Some(Listener { location, locals, callbacks }))
+    Ok(Some(Listener { location, source, locals, callbacks }))
 }
 
-pub(super) fn post(listeners: Vec<Listener<'_>>, globals: &Globals, mut report: impl FnMut(String)) -> Changes {
+pub(super) fn post(listeners: Vec<Listener<'_>>, globals: &Globals, report: impl FnMut(String)) -> Changes {
+    let methods = {
+        let mut registry = OPERATIONS.lock().unwrap();
+        registry.sealed = true;
+        registry.methods.clone()
+    };
+    post_with(listeners, globals, &methods, report)
+}
+
+#[test]
+fn mixed_registry_and_modification_publish_in_phase_order_once() {
+    static CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn prepare(id: &str, arg: &str) -> Result<ItemModificationAction, String> {
+        let value = format!("{id} {arg}");
+        Ok(Box::new(move || CALLS.lock().unwrap().push(value)))
+    }
+    let methods = HashMap::from([("custom", prepare as Prepare)]);
+    let source = r#"
+        ItemEvents.modification(e => e.modify('kubejs:a', i => i.custom(overrideValue)))
+        const rows = ['a', 'b']
+        StartupEvents.registry('item', event => {
+            rows.forEach(key => {
+                let i = event.create(key).custom(first).maxStackSize(4)
+                i = i.custom(make().test((s, v) => s.id === ')')).fireResistant()
+            })
+        })
+    "#;
+    let mut registry = crate::recipes::startup_items::Registry::with_methods(methods.clone());
+    registry.collect("mixed.js", source, &mut |msg| panic!("{msg}"));
+    let rows = registry.into_items();
+    assert_eq!(rows.len(), 2);
+    let mut globals = Globals::default();
+    let listener = register("mixed.js", source, &mut globals).unwrap().unwrap();
+    let changes = post_with(vec![listener], &globals, &methods, |msg| panic!("{msg}"));
+    assert!(CALLS.lock().unwrap().is_empty());
+    for row in &rows {
+        assert_eq!(row.declaration().unwrap().max_stack_size, Some(4));
+        for _ in 0..2 {
+            crate::apply_startup_item(Some(row), &changes, &row.id, &mut Map::new());
+        }
+    }
+    assert_eq!(*CALLS.lock().unwrap(), [
+        "kubejs:a make().test((s, v) => s.id === ')')", "kubejs:a overrideValue",
+        "kubejs:b make().test((s, v) => s.id === ')')",
+    ]);
+}
+
+struct Execution<'a> {
+    source: &'a str,
+    globals: &'a Globals,
+    methods: &'a HashMap<&'static str, Prepare>,
+    changes: &'a mut Changes,
+}
+
+fn post_with(listeners: Vec<Listener<'_>>, globals: &Globals, methods: &HashMap<&'static str, Prepare>,
+    mut report: impl FnMut(String)) -> Changes {
     let mut changes = Changes::default();
-    for Listener { location, mut locals, callbacks } in listeners {
+    for Listener { location, source, mut locals, callbacks } in listeners {
+        let mut run = Execution { source, globals, methods, changes: &mut changes };
         for (event, body) in callbacks {
-            let mut pending = Vec::new();
-            let mut diagnostic = |message: String| report(format!("{location}: {message}"));
-            match Parser(&body).calls(event, globals, &mut locals, &mut pending, false) {
-                Ok(()) => for (id, edits) in pending {
-                    changes.0.entry(id).or_default().extend(edits);
-                },
-                Err(e) => diagnostic(e),
+            // The event container catches at the listener boundary. Earlier writes survive.
+            if let Err(e) = Parser(&body).calls(event, &mut run, &mut locals, false) {
+                report(format!("{location}: {e}"));
             }
         }
     }
@@ -233,8 +333,7 @@ impl<'s, 'a> Parser<'s, 'a> {
         parsed.literal(&["value"])
     }
 
-    fn calls(&mut self, event: &str, globals: &Globals, locals: &mut Locals<'a>,
-        pending: &mut Vec<(String, Vec<Edit>)>, nested: bool)
+    fn calls(&mut self, event: &str, run: &mut Execution<'_>, locals: &mut Locals<'a>, nested: bool)
         -> Result<(), String>
     {
         while !self.0.is_empty() {
@@ -243,10 +342,9 @@ impl<'s, 'a> Parser<'s, 'a> {
                 self.expect(".")?;
                 self.expect("modify")?;
                 self.expect("(")?;
-                let selector = self.value(globals, locals)?;
+                let selector = self.value(run.globals, locals)?;
                 self.expect(",")?;
                 let (item, body) = self.callback()?;
-                let edits = Parser(&body).edits(item, globals, locals)?;
                 let ids = selector.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(&selector));
                 let mut seen = HashSet::new();
                 for id in ids {
@@ -254,39 +352,61 @@ impl<'s, 'a> Parser<'s, 'a> {
                     if id.starts_with('#') { return Err(format!("tag predicates unavailable at startup: {id}")); }
                     let id = if id.contains(':') { id.to_owned() } else { format!("minecraft:{id}") };
                     mod_api::Identifier::parse(&id).map_err(|_| format!("unsupported ItemPredicate {id}"))?;
-                    if seen.insert(id.clone()) { pending.push((id, edits.clone())); }
+                    if seen.insert(id.clone()) {
+                        Parser(&body).edits(item, &id, run, locals)?;
+                    }
                 }
             } else {
                 if nested { return Err("unsupported nested forEach".into()); }
-                let list = self.value(globals, locals)?;
+                let list = self.value(run.globals, locals)?;
                 self.expect(".")?;
                 self.expect("forEach")?;
                 self.expect("(")?;
                 let (param, body) = self.callback()?;
                 if param == event { return Err("shadowed event binding".into()); }
+                let values = list.as_array().ok_or("forEach requires an array")?;
                 let old = locals.remove(param);
-                for value in list.as_array().ok_or("forEach requires an array")? {
+                let result = values.iter().try_for_each(|value| {
                     locals.insert(param, value.clone());
-                    Parser(&body).calls(event, globals, locals, pending, true)?;
-                }
+                    Parser(&body).calls(event, run, locals, true)
+                });
                 locals.remove(param);
                 if let Some(value) = old { locals.insert(param, value); }
+                result?;
             }
             self.eat(";");
         }
         Ok(())
     }
 
-    fn edits(&mut self, item: &str, globals: &Globals, locals: &Locals<'a>) -> Result<Vec<Edit>, String> {
-        let mut out = Vec::new();
+    fn edits(&mut self, item: &str, id: &str, run: &mut Execution<'_>, locals: &Locals<'a>) -> Result<(), String> {
+        let out = run.changes.0.entry(id.to_owned()).or_default();
         while !self.0.is_empty() {
             if self.eat(";") { continue; }
             self.expect(item)?;
             self.expect(".")?;
             let name = self.next()?;
+            if let Some((&method, prepare)) = run.methods.get_key_value(name) {
+                // All tokens borrow this script. Preserve comments, whitespace and
+                // multi-character operators for the extension's argument grammar.
+                let open = self.0.first().ok_or("expected argument list")?;
+                let before = self.0;
+                self.group("(", ")")?;
+                let close = before[before.len() - self.0.len() - 1];
+                let base = run.source.as_ptr().addr();
+                let argument = &run.source[open.as_ptr().addr() + 1 - base..close.as_ptr().addr() - base];
+                let action = prepare(id, argument).map_err(|e| format!("{id}.{name}: {e}"))?;
+                out.retain(|edit| !matches!(edit, Edit::Replacement(key, _) if *key == method));
+                out.push(Edit::Replacement(method, Mutex::new(Some(action))));
+                self.eat(";");
+                continue;
+            }
             let call = self.eat("(");
             if !call { self.expect("=")?; }
-            let value = self.value(globals, locals)?;
+            if call && !builtin(name) {
+                return Err(format!("unsupported ItemModifications operation {name}"));
+            }
+            let value = self.value(run.globals, locals)?;
             let int = || value.as_i64().and_then(|n| i32::try_from(n).ok())
                 .ok_or_else(|| format!("{name} requires an integer"));
             match (name, call) {
@@ -296,7 +416,7 @@ impl<'s, 'a> Parser<'s, 'a> {
                 ("repairCost", false) | ("setRepairCost", true) => out.push(Edit::Int("minecraft:repair_cost", int()?)),
                 ("setFood", true) => {
                     self.expect(",")?;
-                    let saturation = self.value(globals, locals)?.as_f64().ok_or("expected food saturation")? as f32;
+                    let saturation = self.value(run.globals, locals)?.as_f64().ok_or("expected food saturation")? as f32;
                     out.push(Edit::Food(int()?, saturation));
                 }
                 ("setNameKey", true) | ("nameKey", false) => {
@@ -307,6 +427,58 @@ impl<'s, 'a> Parser<'s, 'a> {
             if call { self.expect(")")?; }
             self.eat(";");
         }
-        Ok(out)
+        Ok(())
     }
+}
+
+#[test]
+fn replacement_order_and_listener_failure_boundaries() {
+    static PREPARED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static APPLIED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn prepare(id: &str, arg: &str) -> Result<ItemModificationAction, String> {
+        let value = format!("{id}:{arg}");
+        PREPARED.lock().unwrap().push(value.clone());
+        if arg == "bad" { return Err("bad argument".into()); }
+        Ok(Box::new(move || APPLIED.lock().unwrap().push(value)))
+    }
+    let mut registry = Operations::default();
+    registry.register("extension", prepare).unwrap();
+    assert!(registry.register("extension", prepare).is_err());
+    assert!(registry.register("setFood", prepare).is_err());
+    registry.sealed = true;
+    assert!(registry.register("late", prepare).is_err());
+
+    let src = "const ids = ['demo:a', 'demo:b', 'demo:a'];
+        ItemEvents.modification(e => {
+            e.modify(ids, i => { i.extension(build(x => x === 'a')); i.nameKey = 'first' });
+            e.modify('demo:a', i => i.extension(second));
+            e.modify(ids, i => { i.maxDamage = 9; i.extension(bad); i.nameKey = 'lost' });
+            e.modify('demo:b', i => i.nameKey = 'lost');
+        });
+        ItemEvents.modification(e => {
+            e.modify('demo:b', i => { i.damage = 2; i.missing(1); i.damage = 8 });
+            e.modify('demo:a', i => i.damage = 7);
+        });
+        ItemEvents.modification(e => e.modify('demo:a', i => i.nameKey = 'next'));";
+    let mut globals = Globals::default();
+    let listener = register("startup:test", src, &mut globals).unwrap().unwrap();
+    let mut errors = Vec::new();
+    let changes = post_with(vec![listener], &globals, &registry.methods, |e| errors.push(e));
+    assert_eq!(errors.len(), 2);
+    assert!(errors[0].contains("demo:a.extension: bad argument"));
+    assert!(errors[1].contains("unsupported ItemModifications operation missing"));
+    assert_eq!(*PREPARED.lock().unwrap(), ["demo:a:build(x => x === 'a')", "demo:b:build(x => x === 'a')",
+        "demo:a:second", "demo:a:bad"]);
+    assert!(APPLIED.lock().unwrap().is_empty());
+    assert_eq!(changes.name_keys(), HashSet::from(["first".into(), "next".into()]));
+    let mut a = Map::new();
+    let mut b = Map::new();
+    changes.apply("demo:b", &mut b);
+    changes.apply("demo:a", &mut a);
+    changes.apply("demo:a", &mut a);
+    assert_eq!(a["minecraft:max_damage"], 9);
+    assert!(!a.contains_key("minecraft:damage"));
+    assert_eq!(b["minecraft:damage"], 2);
+    assert!(!b.contains_key("minecraft:max_damage"));
+    assert_eq!(*APPLIED.lock().unwrap(), ["demo:b:build(x => x === 'a')", "demo:a:second"]);
 }

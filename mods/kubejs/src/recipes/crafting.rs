@@ -8,7 +8,7 @@ use mod_api::serde_json::{self, Value};
 pub(crate) fn vanilla_slots(kind: &str, json: &mut String) -> Result<(), &'static str> {
     if !matches!(kind, "minecraft:crafting_shaped" | "minecraft:crafting_shapeless" |
         "minecraft:smelting" | "minecraft:blasting" | "minecraft:smoking" |
-        "minecraft:campfire_cooking" | "minecraft:stonecutting")
+        "minecraft:campfire_cooking" | "minecraft:stonecutting" | "minecraft:smithing_transform")
         || !(json.contains(r#""tag":"#) || json.contains(r#""item":"#))
     {
         return Ok(());
@@ -32,6 +32,13 @@ pub(crate) fn vanilla_slots(kind: &str, json: &mut String) -> Result<(), &'stati
         "minecraft:crafting_shapeless" => {
             if let Some(inputs) = recipe.get_mut("ingredients").and_then(Value::as_array_mut) {
                 inputs.iter_mut().for_each(&mut convert);
+            }
+        }
+        // Only absent transform slots are empty. Trim needs a separate pattern
+        // holder in 26.3 which the 1.21.1 schema does not supply.
+        "minecraft:smithing_transform" => {
+            for name in super::replacement::SMITHING_INPUTS {
+                if let Some(slot) = recipe.get_mut(name) { convert(slot); }
             }
         }
         _ => if let Some(slot) = recipe.get_mut("ingredient") { convert(slot); },
@@ -197,6 +204,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn smithing_preserves_non_plain_inputs_and_absent_slots() {
+        use serde_json::json;
+        for base in [json!({"item":"t:one","components":{}}), json!({"tag":"#t:bad"}),
+            json!({"item":42}), json!({"type":"t:custom","item":"t:one"}),
+            json!([{"item":"t:one"},{"tag":"t:two"}]), json!([]), Value::Null] {
+            let original = json!({"base":base,"addition":{"tag":"t:ores"},"result":{"item":"t:out"}});
+            let mut body = original.to_string();
+            for kind in ["minecraft:smithing_trim", "t:smithing_transform"] {
+                vanilla_slots(kind, &mut body).unwrap();
+                assert_eq!(body, original.to_string());
+            }
+            vanilla_slots("minecraft:smithing_transform", &mut body).unwrap();
+            let mut expected = original;
+            expected["addition"] = json!("#t:ores");
+            assert_eq!(body, expected.to_string());
+        }
+    }
+
+    #[test]
     fn converts_only_plain_vanilla_ingredient_slots() {
         let mut body = String::from(r#"{"ingredients":[{"tag":"t:ores"},{"item":"t:tool"},{"type":"t:custom","item":"t:other"}],"result":{"item":"t:raw"}}"#);
         let original = body.clone();
@@ -210,28 +236,27 @@ mod tests {
 
     #[test]
     fn shaped_alternatives_share_one_pattern_key() {
-        let mut cursor = Cursor::new(r##""ftbstuff:stone_hammer", ["RSR"," S "," S "], {
-            R: "#c:cobblestones", S: ["ftbstuff:stone_rod", "minecraft:stick", ],
+        let mut cursor = Cursor::new(r##""example:stone_hammer", ["RSR"," S "," S "], {
+            R: "#c:cobblestones", S: ["example:stone_rod", "minecraft:stick", ],
         })"##);
         let (_, json) = cursor.crafting(true, &Default::default()).unwrap();
         let recipe: Value = serde_json::from_str(&json).unwrap();
         assert_eq!(recipe["key"], serde_json::json!({
-            "R":"#c:cobblestones", "S":["ftbstuff:stone_rod","minecraft:stick"]
+            "R":"#c:cobblestones", "S":["example:stone_rod","minecraft:stick"]
         }));
         assert_eq!(cursor.remaining(), ")");
     }
 
     #[test]
-    fn oritech_door_preserves_padding_and_keys() {
-        // oritech.js:105
-        let source = r##"Item.of("oritech:tech_door", 1), ["SS ", "CC ", "SS "], {
+    fn shaped_door_preserves_padding_and_keys() {
+        let source = r##"Item.of("example:tech_door", 1), ["SS ", "CC ", "SS "], {
             C: "#c:ingots/copper", S: "#c:ingots/steel",
-        }).id("ftb:oritech/crafting/techdoor")"##;
+        }).id("example:crafting/techdoor")"##;
         let mut cursor = Cursor::new(source);
         let (serializer, json) = cursor.crafting(true, &Default::default()).unwrap();
         assert_eq!(serializer, "minecraft:crafting_shaped");
         assert_eq!(json, concat!(
-            r#"{"type":"minecraft:crafting_shaped","result":{"id":"oritech:tech_door"},"#,
+            r#"{"type":"minecraft:crafting_shaped","result":{"id":"example:tech_door"},"#,
             r#""pattern":["SS ","CC ","SS "],"#,
             r##""key":{"C":"#c:ingots/copper","S":"#c:ingots/steel"}}"##,
         ));

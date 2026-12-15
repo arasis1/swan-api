@@ -3,6 +3,7 @@
 //! An indexed body still needs a consumer before the reload can be applied.
 use super::{Cursor, Error, Globals, arrays::Element, event, function_decls::scan};
 use std::sync::Arc;
+use crate::native_events::Priority;
 
 #[derive(Debug)]
 #[must_use = "bind non-recipe listeners before applying the script"]
@@ -26,6 +27,7 @@ pub struct Function {
 }
 
 pub(crate) struct Projected {
+    pub native_class: Option<(String, Priority)>,
     pub event: String,
     pub callback: Function,
     pub line: usize,
@@ -34,7 +36,15 @@ pub(crate) struct Projected {
 
 impl Projected {
     pub fn global(event: String, callback: Function, line: usize) -> Self {
-        Self { event, callback, line, closure: None }
+        Self { event, callback, line, closure: None, native_class: None }
+    }
+
+    pub fn native(class: String, priority: Priority, callback: Function, line: usize) -> Self {
+        Self { native_class: Some((class, priority)), ..Self::global("NativeEvents.onEvent".into(), callback, line) }
+    }
+
+    pub fn capture(&mut self, locals: &Globals) {
+        self.closure = Some(locals.clone());
     }
 
     // Resolve against the final reload globals, without publishing local names.
@@ -62,6 +72,8 @@ pub enum Registration {
 
 #[derive(Debug)]
 pub struct Binding {
+    pub(crate) native_priority: Priority,
+    pub(crate) uses_java: bool,
     pub(super) start: usize,
     pub line: usize,
     pub registration: Registration,
@@ -120,6 +132,57 @@ impl Cursor<'_> {
         Ok(Registration::Tags(key, self.listener()?))
     }
 
+    fn native_target(&mut self, aliases: Option<&std::collections::HashMap<String, String>>)
+        -> Result<(String, bool, usize, Function), Error>
+    {
+        self.skip()?;
+        let java = !self.remaining().starts_with(['"', '\'', '`']);
+        let class = if !java {
+            self.string()?
+        } else {
+            let name = self.ident()?;
+            if name == "Java" {
+                self.class_literal()?
+            } else {
+                aliases.and_then(|a| a.get(&name)).cloned()
+                    .ok_or_else(|| self.error("unknown native event alias"))?
+            }
+        };
+        self.expect(",")?;
+        Ok((class, java, self.pos, self.listener()?))
+    }
+
+    fn native_arguments(&mut self, aliases: Option<&std::collections::HashMap<String, String>>)
+        -> Result<NativeCall, Error>
+    {
+        let start = self.pos;
+        if let Ok((class, java, first, callback)) = self.native_target(aliases) {
+            return Ok(NativeCall { class, java, first, callback, priority: Ok(Priority::Normal) });
+        }
+        self.pos = start;
+        self.skip()?;
+        // Rhino EnumTypeInfo.wrap accepts case-insensitive names and numeric ordinals.
+        let priority = if self.remaining().starts_with(['"', '\'', '`']) {
+            let name = self.string()?;
+            match name.to_ascii_lowercase().as_str() {
+                "highest" => Ok(Priority::Highest),
+                "high" => Ok(Priority::High),
+                "normal" => Ok(Priority::Normal),
+                "low" => Ok(Priority::Low),
+                "lowest" => Ok(Priority::Lowest),
+                _ => Err(self.error(format!("invalid event priority {name}"))),
+            }
+        } else {
+            let number = self.number()?;
+            let index = number.parse::<f64>().map_err(|_| self.error("invalid event priority"))? as i32;
+            [Priority::Highest, Priority::High, Priority::Normal, Priority::Low, Priority::Lowest]
+                .get(index as usize).copied().ok_or_else(|| self.error(format!("invalid event priority {number}")))
+        };
+        self.expect(",")?;
+        let (class, java, first, callback) = self.native_target(aliases)?;
+        Ok(NativeCall { class, java, first, callback, priority })
+    }
+
     fn listener(&mut self) -> Result<Function, Error> {
         let name = self.callback_receiver()?;
         let callback = self.function_body(vec![name])?;
@@ -135,6 +198,107 @@ pub(crate) fn projected_callback(source: &str, open: usize, end: usize) -> Optio
     c.pos = open + 1;
     let callback = c.listener().ok()?;
     (c.pos == end + 1).then_some(callback)
+}
+
+pub(crate) struct NativeCall {
+    pub class: String,
+    pub java: bool,
+    pub first: usize,
+    pub callback: Function,
+    pub priority: Result<Priority, Error>,
+}
+
+pub(crate) fn projected_native(source: &str, open: usize, end: usize,
+    aliases: &std::collections::HashMap<String, String>) -> Option<NativeCall> {
+    let mut c = Cursor::new(source.get(..=end)?);
+    c.pos = open + 1;
+    let call = c.native_arguments(Some(aliases)).ok()?;
+    (c.pos == end + 1).then_some(call)
+}
+
+#[test]
+fn native_projection_requires_a_complete_class_and_callback_pair() {
+    let parse = |source: &str| projected_native(source, 0, source.len() - 1, &Default::default());
+    let NativeCall { class, callback, .. } = parse("('demo.Outer$Inner', /* comment */ (e) => { f(() => { g(e) }) })").unwrap();
+    assert_eq!(class, "demo.Outer$Inner");
+    assert_eq!(callback.parameters, ["e"]);
+    assert_eq!(callback.body.trim(), "f(() => { g(e) })");
+    for source in ["('demo.Type')", "(type, e=>{})", "('demo.Type', e=>{}", "('demo.Type', e=>{}, x)",
+        "('demo.Type', e=>{}).other()", "('demo.Type', e=>{)"] {
+        assert!(parse(source).is_none(), "{source}");
+    }
+}
+
+// Evaluate only complete const statements referenced by projected callbacks.
+// Other statements in a shared helper file may require a Java runtime.
+pub(crate) fn capture_const(scope: &mut Globals, source: &str,
+    registry: &crate::bindings::BindingRegistry) -> Result<(), Error>
+{
+    let mut c = Cursor::new(source);
+    c.globals = scope.0.clone();
+    if let Some((name, value)) = c.native_constant(registry)? {
+        c.statement_end()?;
+        c.skip()?;
+        Arc::make_mut(&mut c.globals).insert(name, value);
+    } else {
+        c.pos = 0;
+        c.declarations(false)?;
+    }
+    if !c.remaining().is_empty() { return Err(c.error("unsupported native listener constant")); }
+    scope.0 = c.globals;
+    Ok(())
+}
+
+impl Cursor<'_> {
+    fn class_literal(&mut self) -> Result<String, Error> {
+        self.parts(&[".", "loadClass", "("])?;
+        self.skip()?;
+        if !self.remaining().starts_with(['\'', '"']) {
+            return Err(self.error("expected literal native class name"));
+        }
+        let class = self.string()?;
+        self.expect(")")?;
+        Ok(class)
+    }
+
+    fn native_constant(&mut self, registry: &crate::bindings::BindingRegistry)
+        -> Result<Option<(String, Element)>, Error>
+    {
+        let declaration = self.ident()?;
+        let name = self.local_name("", &Default::default())?;
+        self.expect("=")?;
+        let Ok(base) = self.ident() else { return Ok(None) };
+        let (class, mut field) = if base == "Java" {
+            if self.globals.contains_key("Java") || name == "Java" {
+                return Err(self.error("Java.loadClass is shadowed"));
+            }
+            let key = self.class_literal()?;
+            (registry.load_class(&key).map_err(|e| self.error(e))?, None)
+        } else if let Some(Element::Native(class, field)) = self.globals.get(&base) {
+            (class.clone(), field.clone())
+        } else {
+            return Ok(None);
+        };
+        if !matches!(declaration.as_str(), "const" | "let" | "var") {
+            return Err(self.error("expected native alias declaration"));
+        }
+        if field.is_none() && self.eat(".")? {
+            let key = self.ident()?;
+            class.resolve(Some(&key)).map_err(|e| self.error(e))?;
+            field = Some(key);
+        }
+        Ok(Some((name, Element::Native(class, field))))
+    }
+}
+
+/// A class in event position only selects an existing Event descriptor.
+/// It does not grant the callback access to any class or static field.
+pub(crate) fn event_class_literal(source: &str) -> Option<String> {
+    let mut c = Cursor::new(source);
+    if c.ident().ok()? != "Java" { return None; }
+    let class = c.class_literal().ok()?;
+    c.skip().ok()?;
+    c.remaining().is_empty().then_some(class)
 }
 
 // Only (function () { ... })() as a complete statement. Validate the entire
@@ -241,6 +405,8 @@ pub(super) fn separate(source: &mut String, offset: usize) -> Result<(Vec<Bindin
             mixed = true;
             continue;
         }
+        let mut native_priority = Priority::Normal;
+        let mut uses_java = false;
         let registration = match receiver.as_str() {
             "ServerEvents" => {
                 c.expect(".")?;
@@ -292,9 +458,10 @@ pub(super) fn separate(source: &mut String, offset: usize) -> Result<(Vec<Bindin
                 c.expect(".")?;
                 c.expect("onEvent")?;
                 c.expect("(")?;
-                let class = c.string()?;
-                c.expect(",")?;
-                Registration::Native { class, callback: c.listener()? }
+                let NativeCall { class, callback, priority, java, .. } = c.native_arguments(None)?;
+                native_priority = priority?;
+                uses_java = java;
+                Registration::Native { class, callback }
             }
             "let" => {
                 let name = c.local_name("", &Default::default())?;
@@ -317,7 +484,7 @@ pub(super) fn separate(source: &mut String, offset: usize) -> Result<(Vec<Bindin
             _ => return Err(c.error(format!("unsupported server listener {receiver}"))),
         };
         c.statement_end()?;
-        rows.push(Binding { start, line, registration });
+        rows.push(Binding { start, line, registration, native_priority, uses_java });
         registrations.push(start..c.pos);
         spans.push(start..c.pos);
     }

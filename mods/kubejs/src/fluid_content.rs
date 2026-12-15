@@ -61,5 +61,54 @@ fn kubejs_fluid_content(
             content.items.extend(bucket);
         }
     }
+    // Native declarations are known, and each package has read its files.
+    // Check synthesized buckets too, before asking for any item builder.
+    use crate::game::api_values::TryIntoEngine;
+    use kubejs::item_ownership::{Consumer, check_declaration};
+    let consumers: Vec<_> = requests.iter().map(|(_, m, _)| Consumer {
+        id: &m.id,
+        namespaces: &m.namespaces,
+        requires_kubejs: m.dependencies.get("kubejs").is_some_and(|d| !d.details().optional),
+    }).collect();
+    // The request includes native items only. Native blocks join later in
+    // accept_declared, so consult the very same frozen host snapshot for them.
+    let declared = native_declared();
+    kubejs::route_startup_blocks(kjs, &consumers, |index, row| {
+        let (_, owner, native) = &requests[index];
+        let content = results[index].as_mut()
+            .map_err(|e| format!("{} content unavailable: {e}", owner.id))?;
+        if declared.blocks.iter().any(|b| b.id == row.id) {
+            return Err(format!("{}: already declared as native block", owner.id));
+        }
+        if content.blocks.iter().any(|b| b.id == row.id) {
+            let kind = if content.fluids.iter().any(|f| f.id == row.id && f.world.is_some()) {
+                "world fluid block"
+            } else { "static block" };
+            return Err(format!("{}: already declared as {kind}", owner.id));
+        }
+        if row.item {
+            check_declaration(&row.id, native,
+                content.items.iter().map(|i| i.id.as_str()), std::iter::empty(),
+                content.fluids.iter().map(|f| f.bucket_id()),
+            ).map_err(|e| format!("{}: block item {e}", owner.id))?;
+        }
+        let block = row.declaration()?.try_into_engine(&())?;
+        content.declare(&[block], &[])
+    });
+    kubejs::route_startup_items(&requests[kjs].1.namespaces, &consumers, |index, row| {
+        let (_, owner, native) = &requests[index];
+        let content = results[index].as_mut()
+            .map_err(|e| format!("{} content unavailable: {e}", owner.id))?;
+        if declared.blocks.iter().any(|b| b.item && b.id == row.id) {
+            return Err(format!("{}: already declared as native block item", owner.id));
+        }
+        check_declaration(&row.id, native,
+            content.items.iter().map(|i| i.id.as_str()),
+            content.blocks.iter().map(|b| (b.id.as_str(), b.item)),
+            content.fluids.iter().map(|f| f.bucket_id()),
+        ).map_err(|e| format!("{}: {e}", owner.id))?;
+        let item = row.declaration()?.try_into_engine(&())?;
+        content.declare(&[], &[item])
+    });
     results
 }

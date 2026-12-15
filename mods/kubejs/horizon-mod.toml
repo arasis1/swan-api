@@ -1,6 +1,6 @@
 id = "kubejs"
 name = "KubeJS"
-version = "0.1.32"
+version = "0.1.46"
 api = "0.2"
 side = "both"
 capabilities = ["registries"]
@@ -13,6 +13,16 @@ jei = { version = "^0.1.0", optional = true }
 game = "26.3"
 horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+
+[[native.mixin]]
+id = "published-action-recipes"
+target = "horizon_client::game::native_hooks::tags_updated::Game<'_>::native_tags_updated"
+kind = "HEAD"
+helper = "src/published_action_recipes.rs"
+bindings = [
+  { name = "game", ty = "&Game<'_>", value = "&*self" },
+  { name = "cause", ty = "mod_api::TagsUpdateCause", value = "cause" },
+]
 
 [[native.mixin]]
 id = "persistent-data-codec"
@@ -32,10 +42,14 @@ source = "src/remote_visibility.rs"
 [[native.mixin]]
 id = "item-name-languages"
 target = "horizon_client::game::mods::content_overlay"
-kind = "RETURN"
+kind = "HEAD"
+cancellable = true
+priority = 1000
 helper = "src/item_name_languages.rs"
 bindings = [
-  { name = "overlay", ty = "horizon_client::Result<ContentOverlay>", value = "$value" },
+  { name = "root", ty = "&std::path::Path", value = "root" },
+  { name = "sources", ty = "&ModsState", value = "sources" },
+  { name = "jar_store", ty = "&std::path::Path", value = "jar_store" },
 ]
 
 [[native.mixin]]
