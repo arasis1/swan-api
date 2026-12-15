@@ -5,7 +5,7 @@
 [![Rust](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
 [![Horizon](https://img.shields.io/badge/Horizon-26.3%20%2811cd4438%29-purple.svg)](https://github.com/horizon-rust/horizon)
 
-Clean-room Rust native infrastructure for **[Horizon](https://github.com/horizon-rust/horizon)** (the Rust Minecraft engine): a shared mod-interop API (**Swan API**), a JVM-free and JavaScript-runtime-free **KubeJS** script compiler/runtime, clean-room **Curios**, **JEI**, **KubeJSCurios**, **RenderJS**, and **Bookshelf** crates, plus offline modpack auditing and zero-token porting tools.
+Clean-room Rust native infrastructure for **[Horizon](https://github.com/horizon-rust/horizon)** (the Rust Minecraft engine): a shared mod-interop API (**Swan API**), a JVM-free and JavaScript-runtime-free **KubeJS** script compiler/runtime, clean-room **Curios**, **JEI**, **KubeJSCurios**, **RenderJS**, **Bookshelf**, and **Caelus API** crates, plus offline modpack auditing and zero-token porting tools.
 
 Everything targets **unmodified official Horizon releases** (`game = "26.3"`, `api = "0.2"`, pinned commit `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be`, mixins `e59da9094f0c2fdda6c627fe9eff22dec6a906f0`) using standard native mods and mixins—no engine forks, no private SDKs, and no JVM or JavaScript runtime required on Windows or Linux dedicated servers.
 
@@ -13,8 +13,8 @@ Everything targets **unmodified official Horizon releases** (`game = "26.3"`, `a
 
 ## Scale & Verification
 
-> - **49,402 Rust LOC** across **7 clean-room Horizon native crates**
-> - **385 passing Rust unit tests** across all 7 crates (**676 total test executions** including `kubejs --features kubejs/jei`, `0` failed)
+> - **50,272 Rust LOC** across **8 clean-room Horizon native crates**
+> - **390 passing Rust unit tests** across all 8 crates (**681 total test executions** including `kubejs --features kubejs/jei`, `0` failed)
 > - **0 errors, 0 warnings** from `python tools/lint_mod.py --all` (enforced in GitHub Actions CI)
 > - **0 JVM / JavaScript runtime dependencies** and **0 binary or proprietary assets**
 > - **Production-validated** against a **400+ JAR Minecraft 1.21.1 modpack** without bundling any proprietary pack assets
@@ -41,6 +41,7 @@ Porting large modded Minecraft ecosystems to Horizon exposes two systemic proble
 | [`mods/kubejs_curios`](mods/kubejs_curios) | `kubejs-curios` | `1.0.4` | 1,952 | 13 | `MIT` | Bridge connecting `kubejs` scripts to `curios` (`attachCuriosCapability`, equipped curio inspection, and server `canEquip`/`canUnequip`/`drops`/`dropRules` callbacks) |
 | [`mods/renderjs`](mods/renderjs) | `renderjs` | `2101.2.4` | 1,751 | 25 | `MIT` | Client HUD, screen, living-entity, and item-decoration rendering callbacks for `kubejs` scripts with pose stack transforms and Z-axis HUD rotations |
 | [`mods/bookshelf`](mods/bookshelf) | `bookshelf` | `21.1.81` | 355 | 3 | `LGPL-2.1-only` | Shared creative-tab item tags, `bookshelf:fake_player` damage type, localization bundles, and common library helpers built on `swan_api` |
+| [`mods/caelus`](mods/caelus) | `caelus` | `7.0.1` | 870 | 5 | `LGPL-3.0-or-later` | Entity attribute API (`caelus:fall_flying`) and `c:elytra` item tag for modular elytra / fall-flying compatibility across accessories and armor |
 | [`tools/`](tools) | Modpack audit & porting utilities | — | Python + Rust | `py_compile` + `lint_mod` | `MIT OR Apache-2.0` | Unified test runner (`run_tests.py`), Horizon mod static cross-linter (`lint_mod.py`), NeoForge JAR scaffolder (`scaffold_mod_from_jar.py`), pure-Python `.class`/bytecode outliner (`java_outline.py`), modpack auditor (`audit.py`), KubeJS scanner (`kubejs_calls.py`), FTB Quests graph analyzer (`quest_paths.py`), block asset helper (`block_assets.py`), and Windows GUI build wrappers |
 
 ---
@@ -180,7 +181,7 @@ Unit tests compile directly against the official `horizon-rust/horizon` checkout
 git clone --filter=blob:none --no-checkout https://github.com/horizon-rust/horizon.git .horizon-sdk
 git -C .horizon-sdk checkout 11cd4438f756aa5ed1fb90802dfde0cf7a9e38be
 
-# 2. Run all unit tests across all 7 crates + kubejs (--features kubejs/jei)
+# 2. Run all unit tests across all 8 crates + kubejs (--features kubejs/jei)
 python tools/run_tests.py --horizon-sdk .horizon-sdk
 
 # 3. Run static cross-linter & Python syntax check
@@ -192,7 +193,7 @@ python -m py_compile tools/*.py
 
 ## Roadmap & Changelog
 
-See [`CHANGELOG.md`](CHANGELOG.md) for release history (`v0.1.0` through `v0.1.16`).
+See [`CHANGELOG.md`](CHANGELOG.md) for release history (`v0.1.0` through `v0.1.17`).
 
 - **Swan API (`0.2.x`)**:
   - ~~Initial world-load recipe condition registry & `load_world_rest`~~ *(shipped in `0.1.12`–`0.1.15`)*
@@ -221,9 +222,10 @@ This repository contains **zero third-party game textures, sounds, models, or pr
 | [`mods/kubejs`](mods/kubejs) | `kubejs` | KubeJS (`2101.7.2`) | `latvian.dev` | [KubeJS-MC/KubeJS](https://github.com/KubeJS-MC/KubeJS) | [`LGPL-3.0-only`](mods/kubejs/LICENSE) |
 | [`mods/jei`](mods/jei) | `jei` | Just Enough Items (`19.76.1`) | `mezz` | [mezz/JustEnoughItems](https://github.com/mezz/JustEnoughItems) | [`MIT`](mods/jei/LICENSE) |
 | [`mods/curios`](mods/curios) | `curios` | Curios API (`9.6.1`) | `C4` | [TheIllusiveC4/Curios](https://github.com/TheIllusiveC4/Curios) | [`LGPL-3.0-or-later`](mods/curios/LICENSE) |
-| [`mods/kubejs_curios`](mods/kubejs_curios) | `kubejs-curios` | KubeJSCurios (`1.0.4`) | `zhaiji` | *No repository URL in upstream manifest* | [`MIT`](mods/kubejs_curios/LICENSE) |
-| [`mods/renderjs`](mods/renderjs) | `renderjs` | RenderJS (`2101.2.4`) | `chen_1335` | *No repository URL in upstream manifest* | [`MIT`](mods/renderjs/LICENSE) |
+| [`mods/kubejs_curios`](mods/kubejs_curios) | `kubejs-curios` | KubeJSCurios (`1.0.4`) | `zhaiji` | [zhaijineet/KubeJS-Curios](https://github.com/zhaijineet/KubeJS-Curios) | [`MIT`](mods/kubejs_curios/LICENSE) |
+| [`mods/renderjs`](mods/renderjs) | `renderjs` | RenderJS (`2101.2.4`) | `chen_1335` | [ch1335/RenderJS](https://github.com/ch1335/RenderJS) | [`MIT`](mods/renderjs/LICENSE) |
 | [`mods/bookshelf`](mods/bookshelf) | `bookshelf` | Bookshelf (`21.1.81`) | `Darkhax` | [Darkhax-Minecraft/Bookshelf](https://github.com/Darkhax-Minecraft/Bookshelf) | [`LGPL-2.1-only`](mods/bookshelf/LICENSE) |
+| [`mods/caelus`](mods/caelus) | `caelus` | Caelus API (`7.0.1`) | `Illusive Soulworks` | [illusivesoulworks/caelus](https://github.com/illusivesoulworks/caelus) | [`LGPL-3.0-or-later`](mods/caelus/LICENSE) |
 | [`mods/swan-api/data/c`](mods/swan-api/data/c) | `c:*` common tags | NeoForge (`21.1.268`) | NeoForged Contributors | [neoforged/NeoForge](https://github.com/neoforged/NeoForge) | [`LGPL-2.1-only`](mods/swan-api/data/c/LICENSE-LGPL-2.1) |
 
 See [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) for complete attributions and license texts.

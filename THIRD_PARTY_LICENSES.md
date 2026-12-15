@@ -11,9 +11,10 @@ This repository contains original, clean-room Rust implementations and tooling w
 | [`mods/kubejs/`](mods/kubejs) | `kubejs` | KubeJS (`2101.7.2`) | `latvian.dev` | [KubeJS-MC/KubeJS](https://github.com/KubeJS-MC/KubeJS) | `LGPL-3.0-only` |
 | [`mods/jei/`](mods/jei) | `jei` | Just Enough Items (`19.76.1`) | `mezz` | [mezz/JustEnoughItems](https://github.com/mezz/JustEnoughItems) | `MIT` |
 | [`mods/curios/`](mods/curios) | `curios` | Curios API (`9.6.1`) | `C4` | [TheIllusiveC4/Curios](https://github.com/TheIllusiveC4/Curios) | `LGPL-3.0-or-later` |
-| [`mods/kubejs_curios/`](mods/kubejs_curios) | `kubejs-curios` | KubeJSCurios (`1.0.4`) | `zhaiji` | *No repository URL in upstream manifest* | `MIT` |
-| [`mods/renderjs/`](mods/renderjs) | `renderjs` | RenderJS (`2101.2.4`) | `chen_1335` | *No repository URL in upstream manifest* | `MIT` |
+| [`mods/kubejs_curios/`](mods/kubejs_curios) | `kubejs-curios` | KubeJSCurios (`1.0.4`) | `zhaiji` | [zhaijineet/KubeJS-Curios](https://github.com/zhaijineet/KubeJS-Curios) | `MIT` |
+| [`mods/renderjs/`](mods/renderjs) | `renderjs` | RenderJS (`2101.2.4`) | `chen_1335` | [ch1335/RenderJS](https://github.com/ch1335/RenderJS) | `MIT` |
 | [`mods/bookshelf/`](mods/bookshelf) | `bookshelf` | Bookshelf (`21.1.81`) | `Darkhax` | [Darkhax-Minecraft/Bookshelf](https://github.com/Darkhax-Minecraft/Bookshelf) | `LGPL-2.1-only` |
+| [`mods/caelus/`](mods/caelus) | `caelus` | Caelus API (`7.0.1`) | `Illusive Soulworks` | [illusivesoulworks/caelus](https://github.com/illusivesoulworks/caelus) | `LGPL-3.0-or-later` |
 | [`mods/swan-api/data/c/`](mods/swan-api/data/c) | `c:*` common tags | NeoForge (`21.1.268`) | NeoForged Contributors | [neoforged/NeoForge](https://github.com/neoforged/NeoForge) | `LGPL-2.1-only` |
 
 ---
@@ -49,14 +50,14 @@ This repository contains original, clean-room Rust implementations and tooling w
 
 ### 5. KubeJSCurios Compatibility Implementation (`mods/kubejs_curios/`)
 
-- **Upstream Inspiration**: KubeJSCurios (`1.0.4`) by `zhaiji` (`MIT`).
+- **Upstream Inspiration**: [zhaijineet/KubeJS-Curios](https://github.com/zhaijineet/KubeJS-Curios) (`1.0.4`) by `zhaiji` (`MIT`).
 - **Implementation**: Independent Rust bridge connecting `mods/kubejs` scripts to `mods/curios` capabilities and server events (`mods/kubejs_curios`).
 - **License**: Distributed under the MIT License (`MIT`) in [`mods/kubejs_curios/LICENSE`](mods/kubejs_curios/LICENSE).
 - **Affiliation**: Unofficial independent project; not affiliated with `zhaiji`.
 
 ### 6. RenderJS Compatibility Implementation (`mods/renderjs/`)
 
-- **Upstream Inspiration**: RenderJS (`2101.2.4`) by `chen_1335` (`MIT`).
+- **Upstream Inspiration**: [ch1335/RenderJS](https://github.com/ch1335/RenderJS) (`2101.2.4`) by `chen_1335` (`MIT`).
 - **Implementation**: Independent Rust client HUD, screen, living-entity, and item-decoration callback runtime (`mods/renderjs`).
 - **License**: Distributed under the MIT License (`MIT`) in [`mods/renderjs/LICENSE`](mods/renderjs/LICENSE).
 - **Affiliation**: Unofficial independent project; not affiliated with `chen_1335`.
@@ -68,6 +69,13 @@ This repository contains original, clean-room Rust implementations and tooling w
 - **License**: Distributed under GNU Lesser General Public License v2.1 only (`LGPL-2.1-only`) in [`mods/bookshelf/LICENSE`](mods/bookshelf/LICENSE).
 - **Affiliation**: Unofficial independent project; not affiliated with `Darkhax`.
 
-### 8. Horizon SDK Reference (Build-Time Dependency Only)
+### 8. Caelus API Compatibility Implementation (`mods/caelus/`)
+
+- **Upstream Inspiration**: [illusivesoulworks/caelus](https://github.com/illusivesoulworks/caelus) (`7.0.1`) by `Illusive Soulworks` (`LGPL-3.0-or-later`).
+- **Implementation**: Independent Rust `caelus:fall_flying` entity attribute API, `c:elytra` item tag, and localization files (`mods/caelus`) with zero binary assets or copied Java bytecode.
+- **License**: Distributed under GNU Lesser General Public License v3.0 or later (`LGPL-3.0-or-later`) in [`mods/caelus/LICENSE`](mods/caelus/LICENSE).
+- **Affiliation**: Unofficial independent project; not affiliated with Illusive Soulworks.
+
+### 9. Horizon SDK Reference (Build-Time Dependency Only)
 
 - This repository does not vendor Horizon engine source code. Builds and CI link against the official public [`horizon-rust/horizon`](https://github.com/horizon-rust/horizon) repository at the pinned commit specified in each `horizon-mod.toml`.

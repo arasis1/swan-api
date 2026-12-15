@@ -44,6 +44,7 @@ def main() -> int:
         "kubejs_curios",
         "renderjs",
         "bookshelf",
+        "caelus",
     )
     with tempfile.TemporaryDirectory(prefix="swan-api-test-") as tmp:
         stage = Path(tmp)
@@ -80,6 +81,7 @@ def main() -> int:
                 "-p", "kubejs-curios",
                 "-p", "renderjs",
                 "-p", "bookshelf",
+                "-p", "caelus",
             ],
             ["-p", "kubejs", "--features", "kubejs/jei"],
         ):

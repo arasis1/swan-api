@@ -4,6 +4,14 @@ All notable changes to the **Swan API & Horizon Modpack Runtime Suite** are docu
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.17] - 2026-12-16
+
+### Added
+- **`mods/caelus` (`7.0.1`, `LGPL-3.0-or-later`)**: Clean-room, zero-binary Rust implementation of the Caelus API (`caelus:fall_flying` entity attribute, `c:elytra` item tag, localization bundles, 870 Rust LOC, 5 unit tests), bringing the suite past **50,000 Rust LOC** across **8 crates**.
+
+### Fixed
+- **Upstream Attribution URLs**: Populated verified GitHub repository links for `kubejs_curios` ([zhaijineet/KubeJS-Curios](https://github.com/zhaijineet/KubeJS-Curios)) and `renderjs` ([ch1335/RenderJS](https://github.com/ch1335/RenderJS)) in `README.md` and `THIRD_PARTY_LICENSES.md`.
+
 ## [0.1.16] - 2026-12-15
 
 ### Added
