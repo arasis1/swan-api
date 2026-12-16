@@ -1,10 +1,10 @@
 id = "jei"
 name = "Just Enough Items"
-version = "0.1.0"
+version = "0.1.1"
 description = "Clean-room item and recipe viewer: search, bookmarks, recipe/usage lookup, tooltips, and ghost drags."
 license = "MIT"
 api = "0.2"
-side = "client"
+side = "both"
 capabilities = ["registries"]
 
 [native]
@@ -17,6 +17,22 @@ id = "ingredient-list"
 file = "crates/horizon-client/src/game.rs"
 name = "jei_overlay"
 source = "src/native.rs"
+
+# Ordinary screen Post follows the mod's own content (after Win, Options and DebugOptions).
+[[native.mixin]]
+id = "mod-screen-recipes"
+target = "horizon_client::game::Game<'_>::hud_layers_into"
+kind = "AFTER_CALL"
+result = "()"
+selector = "self.draw_screen_with_post_hook"
+# Count all four pristine calls, then select only the ordinary screen.
+ordinal = 3
+require = 4
+helper = "src/mod_screen.rs"
+bindings = [
+  { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
+  { name = "batch", ty = "&mut HudBatch", value = "&mut *batch" },
+]
 
 [[native.mixin]]
 id = "inventory-overlay"

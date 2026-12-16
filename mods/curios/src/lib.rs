@@ -20,12 +20,16 @@ pub mod sync;
 mod tests;
 
 use mod_api::*;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub struct Curios {
     integrations: Arc<extensions::RuntimeIntegrations>,
     server: reload::Server,
     menu: menu::MenuState,
+    pending_broadcast: AtomicBool,
 }
 
 impl Default for Curios {
@@ -36,6 +40,7 @@ impl Default for Curios {
             integrations,
             server,
             menu: menu::MenuState::default(),
+            pending_broadcast: AtomicBool::new(false),
         }
     }
 }
@@ -46,12 +51,8 @@ impl Hooks for Curios {
         event.configs.extend(config::registrations());
     }
 
-    fn config_loading(&self, host: HostSide, event: &mut ConfigLoadingEvent<'_>) {
-        if matches!(config::load(event.config), config::ConfigUpdate::Server)
-            && let HostSide::Server(server) = host
-        {
-            sync::broadcast_all(server);
-        }
+    fn config_loading(&self, _: HostSide, event: &mut ConfigLoadingEvent<'_>) {
+        let _ = config::load(event.config);
     }
 
     fn config_reloading(&self, host: HostSide, event: &mut ConfigReloadingEvent<'_>) {
@@ -62,10 +63,8 @@ impl Hooks for Curios {
         }
     }
 
-    fn config_unloading(&self, host: &mut dyn ServerHost, event: &mut ConfigUnloadingEvent<'_>) {
-        if matches!(config::unload(event.config), config::ConfigUpdate::Server) {
-            sync::broadcast_all(host);
-        }
+    fn config_unloading(&self, _: &mut dyn ServerHost, event: &mut ConfigUnloadingEvent<'_>) {
+        let _ = config::unload(event.config);
     }
 
     fn component_types(&self, _: &RegistrationContext, event: &mut ComponentTypesEvent<'_>) {
@@ -114,8 +113,8 @@ impl Hooks for Curios {
         match side {
             HostSide::Server(host) => {
                 self.server.tags_updated(HostSide::Server(host), event);
-                if matches!(event.cause, TagsUpdateCause::ServerDataLoad { .. }) {
-                    sync::broadcast_all(host);
+                if matches!(event.cause, TagsUpdateCause::ServerDataLoad { reload: true }) {
+                    self.pending_broadcast.store(true, Ordering::Release);
                 }
             }
             HostSide::Client(host) => self.server.tags_updated(HostSide::Client(host), event),
@@ -170,6 +169,9 @@ impl Hooks for Curios {
     }
 
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
+        if self.pending_broadcast.swap(false, Ordering::AcqRel) {
+            sync::broadcast_all(host);
+        }
         if matches!(event.phase, ServerTickPhase::ServerTickEnd { .. }) {
             self.menu.server_tick(host);
         }

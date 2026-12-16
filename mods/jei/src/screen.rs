@@ -39,6 +39,7 @@ struct Overlay {
     pages: usize,
     bounds: Option<[f32; 4]>,
     runtime: Option<Arc<Runtime>>,
+    mod_owner: Option<String>,
     dirty: bool,
     indices: Vec<usize>,
     cells: Vec<(usize, f32, f32)>,
@@ -52,6 +53,7 @@ struct Overlay {
     bookmark_bar: Option<BookmarkBarFrame>,
     bookmark_drag: Option<BookmarkDrag>,
     viewer: RecipeViewerState,
+    transfers: Option<TransferButtons>,
 }
 
 impl Default for Overlay {
@@ -68,6 +70,7 @@ impl Default for Overlay {
             pages: 1,
             bounds: None,
             runtime: None,
+            mod_owner: None,
             dirty: false,
             indices: Vec::new(),
             cells: Vec::new(),
@@ -81,6 +84,7 @@ impl Default for Overlay {
             bookmark_bar: None,
             bookmark_drag: None,
             viewer: RecipeViewerState::default(),
+            transfers: None,
         }
     }
 }
@@ -132,6 +136,43 @@ pub fn hints_enabled() -> bool {
     GUI.lock().unwrap().hints
 }
 
+/// Open the live recipe viewer for recipes producing `id` (JEI OUTPUT focus).
+pub fn show_item_recipes(id: &str) -> bool {
+    let mut gui = GUI.lock().unwrap();
+    let Some(rt) = gui.runtime.clone() else { return false };
+    gui.viewer.open_recipes(&rt, Bookmark::item(id, Value::Null))
+}
+
+/// A catalog from a previous inventory is insufficient. The native Post
+/// hook must have reached this screen since it opened.
+pub fn mod_screen_ready(owner: &str) -> bool {
+    let gui = GUI.lock().unwrap();
+    gui.mod_owner.as_deref() == Some(owner) && gui.runtime.is_some()
+}
+
+pub fn mod_screen_viewer_open(owner: &str) -> bool {
+    let gui = GUI.lock().unwrap();
+    gui.mod_owner.as_deref() == Some(owner) && gui.viewer.is_open()
+}
+
+#[doc(hidden)]
+pub fn mod_screen_frame(
+    owner: &str, width: f32, height: f32, mouse: [f32; 2], tick_sec: u64,
+) -> Option<OverlayFrame> {
+    let mut gui = GUI.lock().unwrap();
+    gui.runtime.as_ref()?;
+    if gui.mod_owner.as_deref() != Some(owner) {
+        gui.viewer.close();
+        gui.mod_owner = Some(owner.to_owned());
+        gui.bounds = None;
+        gui.cells.clear();
+        gui.bookmark_bar = None;
+        gui.focus = false;
+    }
+    if !gui.viewer.is_open() { return None; }
+    Some(gui.layout_full(0., width, width, height, &[], mouse, tick_sec))
+}
+
 /// Hit-test the most recently rendered page in scaled GUI coordinates.
 pub fn item_under_mouse<R>(mouse: [f32; 2], read: impl FnOnce(&crate::Item) -> R) -> Option<R> {
     let (rt, index, _) = pick(mouse)?;
@@ -172,7 +213,10 @@ pub fn filtered_items<R>(read: impl FnOnce(&Runtime, &[usize]) -> R) -> Option<R
 pub fn install(runtime: Runtime) {
     crate::ghost::cancel();
     let mut gui = GUI.lock().unwrap();
+    gui.mod_owner = None;
     gui.runtime = Some(Arc::new(runtime));
+    gui.transfers = None;
+    gui.viewer.last_frame = None;
     gui.cells.clear();
     gui.dirty = true;
     gui.page = 0;
@@ -187,6 +231,7 @@ pub fn stop() {
         gui.bookmark_bar = None;
         gui.bookmark_drag = None;
         gui.viewer.close();
+        gui.mod_owner = None;
         gui.runtime.take()
     };
     if let Some(rt) = old {
@@ -209,7 +254,9 @@ pub fn overlay_frame(
     mouse: [f32; 2],
     tick_sec: u64,
 ) -> OverlayFrame {
-    GUI.lock().unwrap().layout_full(left, right, width, height, excluded, mouse, tick_sec)
+    let mut gui = GUI.lock().unwrap();
+    if gui.mod_owner.take().is_some() { gui.viewer.close(); }
+    gui.layout_full(left, right, width, height, excluded, mouse, tick_sec)
 }
 
 fn tag_to_json(tag: &Tag) -> Value {
@@ -396,9 +443,10 @@ impl Overlay {
         mouse: [f32; 2],
         tick_sec: u64,
     ) -> OverlayFrame {
-        let grid = self.layout(right, width, height, excluded);
+        let viewer_only = self.mod_owner.is_some();
+        let grid = if viewer_only { None } else { self.layout(right, width, height, excluded) };
         let rt_clone = self.runtime.clone();
-        let bookmarks = if !self.hidden && self.show_bookmarks {
+        let bookmarks = if !viewer_only && !self.hidden && self.show_bookmarks {
             if let Some(rt) = rt_clone.as_deref() {
                 let drag_from = self.bookmark_drag.map(|d| d.from);
                 bookmarks::layout_bar(
@@ -419,7 +467,7 @@ impl Overlay {
         };
         self.bookmark_bar = bookmarks.clone();
 
-        let viewer = if !self.hidden {
+        let viewer = if viewer_only || !self.hidden {
             if let Some(rt) = rt_clone.as_deref() {
                 self.viewer.layout(rt, width, height, mouse, tick_sec)
             } else {
@@ -985,9 +1033,41 @@ fn input_to_grid() {
 #[derive(Default)]
 pub struct Mod;
 
+struct TransferButtons {
+    menu: MenuRef,
+    kind: String,
+    category: String,
+    cards: Vec<(String, [f32; 4], bool)>,
+}
+
+pub(crate) fn preview_transfers(h: &dyn ClientHost, screen: &ScreenView<'_>,
+    mut draw: impl FnMut([f32; 4], bool)) {
+    let mut gui = GUI.lock().unwrap();
+    gui.transfers = None;
+    if gui.hidden || !gui.viewer.is_open() { return; }
+    let (Some(kind), Some(menu), Some(rt), Some(frame)) =
+        (screen.menu, h.screen_menu(), gui.runtime.clone(), gui.viewer.last_frame.as_ref())
+        else { return };
+    if rt.transfers.is_empty() { return; }
+    let category = frame.category_id.clone();
+    let mut cards: Vec<_> = frame.cards.iter().map(|c| (c.recipe_id.clone(), c.transfer_rect(), false)).collect();
+    drop(gui);
+    cards.retain_mut(|(id, rect, active)| {
+        *active = match rt.simulate_transfer(h, menu, kind, &category, id, false) {
+            Err(crate::transfer::Error::Unsupported) => return false,
+            Err(_) => false,
+            Ok(()) => true,
+        };
+        draw(*rect, *active);
+        true
+    });
+    GUI.lock().unwrap().transfers = Some(TransferButtons { menu, kind: kind.into(), category, cards });
+}
+
 #[mod_api::horizon_mod]
 impl Hooks for Mod {
     fn register(&self, r: &mut dyn Registrar, cx: &RegistrationContext) {
+        crate::transfer::register(r);
         for (id, key, mods, label) in [
             ("recipe", "key.keyboard.r", 0u32, "Show recipes"),
             ("uses", "key.keyboard.u", 0, "Show uses"),
@@ -1089,6 +1169,7 @@ impl Hooks for Mod {
         gui.bounds = None;
         gui.bookmark_drag = None;
         gui.viewer.close();
+        gui.mod_owner = None;
         None
     }
 
@@ -1102,11 +1183,23 @@ impl Hooks for Mod {
         gui.bookmark_bar = None;
         gui.bookmark_drag = None;
         gui.viewer.close();
+        gui.mod_owner = None;
     }
 
     fn screen_render_post(&self, h: &dyn ClientHost, e: &mut ScreenRenderPostEvent<'_>) {
         GUI.lock().unwrap().sync_from_host(h);
         crate::ghost::highlight(h, e);
+        preview_transfers(h, e.screen, |rect, active| {
+            let [x,y,_,_] = rect;
+            let color = if !active { 0xff595959 } else if inside(e.screen.mouse, rect) {
+                0xff6686c5
+            } else { 0xff808080 };
+            e.draw.fill(rect, 0xff202020);
+            e.draw.fill([x+1.,y+1.,11.,11.], color);
+            let ink = if active { 0xffffffff } else { 0xffb0b0b0 };
+            e.draw.fill([x+3.,y+6.,7.,1.], ink);
+            e.draw.fill([x+6.,y+3.,1.,7.], ink);
+        });
     }
 
     fn screen_mouse_button_pressed_pre(&self, h: &dyn ClientHost, e: &mut ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
@@ -1118,6 +1211,22 @@ impl Hooks for Mod {
             gui.sync_from_host(h);
             // If recipe viewer is open and mouse is inside it, let viewer consume before ghost drag.
             if gui.viewer.last_frame.as_ref().is_some_and(|f| f.contains(e.screen.mouse)) {
+                if e.button == 0 && !gui.hidden
+                    && let (Some(buttons), Some(kind), Some(rt), Some(frame)) =
+                        (&gui.transfers, e.screen.menu, gui.runtime.clone(), gui.viewer.last_frame.as_ref())
+                    && buttons.kind == kind && buttons.category == frame.category_id
+                    && let Some(card) = frame.cards.iter().find(|c| inside(e.screen.mouse, c.transfer_rect()))
+                    && buttons.cards.iter().any(|(id, rect, _)| *id == card.recipe_id && *rect == card.transfer_rect())
+                {
+                    let menu = buttons.menu;
+                    let category = frame.category_id.clone();
+                    let id = card.recipe_id.clone();
+                    drop(gui);
+                    if rt.request_transfer(h, menu, kind, &category, &id, e.modifiers & SHIFT_MOD != 0).is_ok() {
+                        GUI.lock().unwrap().viewer.close();
+                    }
+                    return Flow::Cancel;
+                }
                 return gui.click_with_mods(e.screen.mouse, e.button, e.modifiers, Some(h));
             }
         }

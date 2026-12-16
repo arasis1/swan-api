@@ -7,13 +7,15 @@ mod search;
 pub mod bookmarks;
 pub mod ghost;
 pub mod recipes;
+pub mod transfer;
 mod screen;
 pub use bookmarks::{Bookmark, BookmarkBarFrame, BookmarkCell, BookmarkKind, BookmarkList, ToggleResult};
 pub use recipes::{RecipeCounts, RecipeEntry, RecipeIngredient, RecipeKind, RecipeSlot, RecipeViewerFrame, RecipeViewerState, SortMode};
 pub use screen::{
     Frame, Mod, OverlayFrame, TooltipTarget,
     frame, overlay_frame, hooks, install, runtime, stop, filtered_items, item_under_mouse, fluid_under_mouse,
-    set_collecting, is_bookmarked, hints_enabled,
+    set_collecting, is_bookmarked, hints_enabled, show_item_recipes,
+    mod_screen_frame, mod_screen_ready, mod_screen_viewer_open,
 };
 #[cfg(test)]
 mod tests;
@@ -27,13 +29,14 @@ pub trait Plugin: Sync {
     fn register_ingredients(&self, _runtime: &mut Runtime) {}
     fn register_categories(&self, _runtime: &mut Runtime) {}
     fn register_recipes(&self, _runtime: &mut Runtime) {}
+    fn register_recipe_transfer_handlers(&self, _r: &mut transfer::Registration) {}
     fn on_runtime_available(&self, _runtime: &mut Runtime) {}
     fn on_runtime_unavailable(&self) {}
 }
 static PLUGINS: Mutex<Vec<(&'static str,&'static dyn Plugin)>> = Mutex::new(Vec::new());
 static REVISION: AtomicU64 = AtomicU64::new(1);
 
-/// Call once at client registration. No plugin code runs under the registry lock.
+/// Transfer providers register on both sides. No plugin code runs under the registry lock.
 pub fn register_plugin(plugin: &'static dyn Plugin) -> bool {
     let uid=plugin.uid();
     let mut list = PLUGINS.lock().unwrap();
@@ -110,6 +113,7 @@ pub struct Runtime {
     fluid_replacements:HashMap<usize,Fluid>,
     pub categories: Vec<Category>,
     pub recipe_entries: Vec<recipes::RecipeEntry>,
+    transfers: transfer::Registration,
     plugins: Vec<&'static dyn Plugin>,
     positions: HashMap<(String,Option<Value>),usize>,
     live: bool,
@@ -240,6 +244,7 @@ impl Runtime {
         for slot in self.positions.values_mut() {*slot=sorted[*slot];}
         for p in &plugins { p.register_categories(self); }
         for p in &plugins { p.register_recipes(self); }
+        for p in &plugins { p.register_recipe_transfer_handlers(&mut self.transfers); }
         self.live=true;
         for p in plugins { p.on_runtime_available(self); }
     }

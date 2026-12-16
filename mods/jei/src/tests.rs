@@ -411,6 +411,56 @@ fn recipe_viewer_navigation_tabs_paging_cycling_and_history() {
     assert!(!viewer.is_open());
 }
 
+fn screen_with_stick_recipe() -> Runtime {
+    // Build runtime with distinct mod/name/id orderings + a crafting recipe.
+    let mut rt = Runtime::default();
+    rt.add_item(0, "zzz:alpha", Value::Null, "Zeta", &[], false, || vec!["Alpha".into()]);
+    rt.add_item(1, "minecraft:stick", Value::Null, "Minecraft", &[], false, || vec!["Stick".into()]);
+    rt.add_item(2, "aaa:zebra", Value::Null, "AlphaMod", &[], false, || vec!["Zebra".into()]);
+    rt.category("minecraft:crafting", &[]);
+    rt.add_recipe(RecipeEntry {
+        id: "minecraft:stick".into(),
+        category: "minecraft:crafting".into(),
+        kind: RecipeKind::CraftingShapeless,
+        width: 0,
+        height: 0,
+        inputs: vec![RecipeSlot::single(RecipeIngredient::item("aaa:zebra", 1, Value::Null))],
+        outputs: vec![RecipeSlot::single(RecipeIngredient::item("minecraft:stick", 4, Value::Null))],
+        cooking_time: None,
+        experience: None,
+        note: String::new(),
+    });
+    rt.finish();
+    rt
+}
+
+#[test]
+fn show_item_recipes_respects_screen_lifecycle_and_output_focus() {
+    let _guard = SCREEN_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = screen_with_stick_recipe();
+    stop();
+    assert!(!show_item_recipes("minecraft:stick"));
+    install(rt);
+    assert!(!mod_screen_ready("example"));
+    let modal = |owner| mod_screen_frame(owner, 420., 260., [0., 0.], 0);
+    assert!(modal("example").is_none());
+    assert!(mod_screen_ready("example"));
+    assert!(!mod_screen_ready("other"));
+    assert!(!show_item_recipes("minecraft:missing"));
+    assert!(!mod_screen_viewer_open("example"));
+    assert!(show_item_recipes("minecraft:stick"));
+    assert!(mod_screen_viewer_open("example"));
+    assert!(!show_item_recipes("aaa:zebra")); // input only, never an OUTPUT
+    let opened = modal("example").unwrap();
+    assert!(opened.grid.is_none() && opened.bookmarks.is_none());
+    let viewer = opened.viewer.unwrap();
+    assert_eq!(viewer.cards[0].recipe_id, "minecraft:stick");
+    assert!(!viewer.can_go_back);
+    assert!(modal("other").is_none());
+    assert!(!mod_screen_ready("example"));
+    stop();
+}
+
 #[test]
 fn sort_modes_and_search_editing_with_bookmarks_and_tooltips() {
     let _guard = SCREEN_TEST.lock().unwrap_or_else(|e| e.into_inner());
@@ -481,25 +531,7 @@ fn sort_modes_and_search_editing_with_bookmarks_and_tooltips() {
         fn item_key_id(&self, _: ItemKey) -> String { "minecraft:stick".into() }
     }
 
-    // Build runtime with distinct mod/name/id orderings + a crafting recipe.
-    let mut rt = Runtime::default();
-    rt.add_item(0, "zzz:alpha", Value::Null, "Zeta", &[], false, || vec!["Alpha".into()]);
-    rt.add_item(1, "minecraft:stick", Value::Null, "Minecraft", &[], false, || vec!["Stick".into()]);
-    rt.add_item(2, "aaa:zebra", Value::Null, "AlphaMod", &[], false, || vec!["Zebra".into()]);
-    rt.category("minecraft:crafting", &[]);
-    rt.add_recipe(RecipeEntry {
-        id: "minecraft:stick".into(),
-        category: "minecraft:crafting".into(),
-        kind: RecipeKind::CraftingShapeless,
-        width: 0,
-        height: 0,
-        inputs: vec![RecipeSlot::single(RecipeIngredient::item("aaa:zebra", 1, Value::Null))],
-        outputs: vec![RecipeSlot::single(RecipeIngredient::item("minecraft:stick", 4, Value::Null))],
-        cooking_time: None,
-        experience: None,
-        note: String::new(),
-    });
-    rt.finish();
+    let rt = screen_with_stick_recipe();
 
     // Verify all 3 SortModes.
     assert_eq!(rt.filtered_sorted("", SortMode::Mod).iter().map(|&i| rt.items[i].id.as_str()).collect::<Vec<_>>(),

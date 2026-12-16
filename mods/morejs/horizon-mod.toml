@@ -1,0 +1,17 @@
+id = "morejs"
+name = "MoreJS"
+version = "1.21.1"
+license = "LGPL-3.0-only"
+description = "More KubeJS stuff."
+authors = ["AlmostReliable"]
+api = "0.2"
+side = "both"
+capabilities = ["registries"]
+
+[dependencies]
+kubejs = "^0.1.46"
+
+[native]
+game = "26.3"
+horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

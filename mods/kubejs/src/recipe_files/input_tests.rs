@@ -265,3 +265,119 @@ fn registry_targets_distinguish_absence_empty_and_membership_across_reloads() {
     let changed = events.resolve("minecraft:entity_type", Some(&["sample:new".into()]), |w| panic!("{w}")).unwrap();
     assert!(matches!(&changed[0], Op::Add { items, .. } if items == &["sample:new"]));
 }
+
+#[test]
+#[ignore = "requires the original 1.25.0 serverpack and registry fixture"]
+fn pack_inputs() {
+    let root = PathBuf::from(std::env::var_os("KJS_PACK_ROOT").unwrap());
+    let fixture = PathBuf::from(std::env::var_os("KJS_REGISTRY").unwrap());
+    let lines = |name: &str| fs::read_to_string(fixture.join(name)).unwrap()
+        .lines().map(str::to_owned).collect::<Vec<_>>();
+    let loaded = lines("mods.txt").into_iter().chain(["stoneblock_progression".to_owned()]).collect();
+    let mut items = lines("items.txt");
+    items.extend(lines("upgrades.txt"));
+    let mut startup = startup_globals(&root, &loaded).unwrap();
+    startup.set_loaded_mods(&loaded);
+    let mut allocation = ServerRecipeIds::with_startup(startup);
+    let mut scripts = collect(&root, Some(&loaded)).unwrap();
+    sort_scripts(&mut scripts);
+    assert_eq!(scripts.len(), 122);
+    let mut tag_keys = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
+    assert_eq!(scripts[0].location, "server_scripts:unification/remove.js");
+    assert_eq!(scripts.last().unwrap().location, "server_scripts:recipes/mods/industrial_foregoing.js");
+    for file in &scripts {
+        let path = file.location.strip_prefix("server_scripts:").unwrap();
+        assert!(seen.insert(path.to_owned()));
+        if path == "event_handlers/server/jei.js" {
+            assert!(file.source.contains("RecipeViewerEvents.removeCategories"));
+            assert!(file.source.contains("RecipeViewerEvents.removeEntries"));
+            assert!(!file.source.contains("addInformation"));
+            continue;
+        }
+        assert!(path.starts_with("recipes/") || path.starts_with("unification/") || path.starts_with("tags/"));
+        let raw = fs::read_to_string(root.join("kubejs/server_scripts").join(path)).unwrap();
+        let expected = raw.lines().map(|line| {
+            if line.trim().is_empty() || line.trim_start().starts_with("//") { "" } else { line }
+        }).collect::<Vec<_>>().join("\n");
+        assert_eq!(file.source, expected, "{path}");
+        let script = allocation.load_script_with_inventory(file.source.clone(), Some(&loaded), Some(&items))
+            .unwrap_or_else(|e| panic!("{path}:{}: {}", e.line, e.message));
+        for binding in script.bindings {
+            if let crate::recipes::listeners::Registration::Tags(key, _) = binding.registration {
+                tag_keys.insert(key);
+            }
+        }
+    }
+    assert_eq!(tag_keys.into_iter().collect::<Vec<_>>(), [
+        "mekanism:chemical", "minecraft:block", "minecraft:block_entity_type",
+        "minecraft:entity_type", "minecraft:fluid", "minecraft:item", "minecraft:painting_variant",
+        "minecraft:point_of_interest_type", "minecraft:worldgen/biome",
+    ]);
+    let tag_files = scripts.into_iter().filter(|s| s.location.starts_with("server_scripts:tags/")).collect::<Vec<_>>();
+    assert_eq!(tag_files.len(), 8);
+    let active = Active::default();
+    let mut table = active.table(None).unwrap();
+    table.item_ids = Some(&items);
+    table.loaded = Some(&loaded);
+    let blocks = ["custommachinery:block".into()];
+    let snap = compile_with_inventories(tag_files, table, Default::default(), Some(&blocks)).unwrap().snapshot;
+    use crate::recipes::item_tags::Op;
+    assert!(snap.block_tags.iter().any(|op| matches!(op, Op::Add { tag, items }
+        if tag == "projecte:blacklist/time_watch" && items == &blocks)));
+    let events = snap.registry_events;
+    assert_eq!(events.keys().count(), 6);
+    for (key, member, expected) in [
+        ("minecraft:block_entity_type", "mekanism:machine", "justenoughcraftingtables:excluded"),
+        ("minecraft:entity_type", "cataclysm_extra:test", "ars_nouveau:jar_blacklist"),
+        ("minecraft:worldgen/biome", "ftb:stone", "ftb:is_stone"),
+        ("minecraft:painting_variant", "ftb:stoneblock_4", "ftbstuff:drops_with_variant"),
+        ("minecraft:point_of_interest_type", "ftb:geologist", "minecraft:acquirable_job_site"),
+        ("mekanism:chemical", "ftb:nickel", "mekanism:nickel"),
+    ] {
+        let ops = events.resolve(key, Some(&[member.into()]), |_| {}).unwrap();
+        assert!(ops.iter().any(|op| matches!(op, Op::Add { tag, items }
+            if tag == expected && items.iter().any(|id| id == member))), "{key}");
+    }
+    eprintln!("{} selected, 9 registry keys, 6 additional targets checked with fixture IDs", seen.len());
+}
+
+#[cfg(feature = "jei")]
+#[test]
+#[ignore = "requires original serverpack"]
+fn viewer_pack() {
+    use mod_api::serde_json::json;
+    let files = RecipeFiles::default();
+    let root = PathBuf::from(std::env::var_os("KJS_PACK_ROOT").unwrap());
+    files.root.set(Ok(root.clone())).unwrap();
+    let client = files.client_removals().unwrap();
+    assert!(client.hides_item("chicken_roost:water_egg", &json!({})));
+    assert!(client.hides_item("ftbunearthed:worker_token", &json!({
+        "ftbunearthed:worker_data":{"type":"ftb:stone","profession":"minecraft:armorer"},
+        "minecraft:max_stack_size":64
+    })));
+    assert!(!client.hides_item("ftbunearthed:worker_token", &json!({})));
+    let path = "event_handlers/server/jei.js";
+    let source = fs::read_to_string(root.join("kubejs/server_scripts").join(path)).unwrap();
+    let projected = inputs::select(vec![script(path, source).unwrap().unwrap()], None).unwrap();
+    let snap = compile_scripts(projected, Active::default().table(None).unwrap()).unwrap().snapshot;
+    let data = crate::viewer::Removals::from_snapshot(&snap);
+    assert!(data.hides_category("justdynathings:generatorfluidt1"));
+    assert!(data.hides_item("m:camo_application_blue", &json!({})));
+    crate::jei_plugin::register(&files);
+    crate::viewer::receive(&data.encode().unwrap()).unwrap();
+    for (components, removed) in [
+        (json!({"ftbunearthed:worker_data":{"type":"ftb:stone","profession":"minecraft:armorer"},
+            "minecraft:max_stack_size":64}), true),
+        (json!({"ftbunearthed:worker_data":{"type":"ftb:other","profession":"minecraft:armorer"}}), false),
+    ] {
+        let mut rt = jei::Runtime::begin();
+        for (i, id) in ["chicken_roost:water_egg", "m:camo_application_blue", "m:kept"].iter().enumerate() {
+            rt.add_item(i, id, json!({}), "M", &[], false, Vec::new).unwrap();
+        }
+        rt.add_item(3, "ftbunearthed:worker_token", components, "M", &[], false, Vec::new).unwrap();
+        rt.finish();
+        assert_eq!(rt.filtered(""), if removed { vec![2] } else { vec![2,3] });
+    }
+    crate::viewer::disconnect();
+}

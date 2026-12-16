@@ -1,0 +1,13 @@
+[package]
+# Upstream: attributefix-neoforge-1.21.1-21.1.3.jar (21.1.3), license: LGPL-2.1-only
+name = "attributefix"
+version = "21.1.3"
+edition = "2024"
+license = "LGPL-2.1-only"
+description = "Extends the maximum attribute ranges to allow for higher values."
+publish = false
+
+[lib]
+
+[dependencies]
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }

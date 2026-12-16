@@ -5,9 +5,9 @@ Uses a zero-JVM pure-Python `.class` parser for `--list` and `--outline` (~5ms),
 and auto-discovers `javap.exe` for `--method` single-method bytecode slicing (<=120 lines).
 
 Usage:
-    python3 -B tools/java_outline.py --jar <pack>/mods/<file>.jar --list [pattern]
-    python3 -B tools/java_outline.py --jar <pack>/mods/<file>.jar --outline <ClassNameOrPattern>
-    python3 -B tools/java_outline.py --jar <pack>/mods/<file>.jar --method <ClassName> <methodName>
+    python.exe -B tools/java_outline.py --jar serverpack/mods/<file>.jar --list [pattern]
+    python.exe -B tools/java_outline.py --jar serverpack/mods/<file>.jar --outline <ClassNameOrPattern>
+    python.exe -B tools/java_outline.py --jar serverpack/mods/<file>.jar --method <ClassName> <methodName>
 """
 
 from __future__ import annotations
@@ -439,6 +439,7 @@ def find_javap() -> str | None:
         Path(r"C:\Program Files\Eclipse Adoptium"),
         Path(r"C:\Program Files\Microsoft"),
         Path(r"C:\Program Files\Zulu"),
+        Path("serverpack/jre"),
     ):
         if root.is_dir():
             for p in root.rglob("javap.exe"):

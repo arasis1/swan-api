@@ -463,3 +463,100 @@ fn builtin_slot_jsons_decode_cleanly() {
     assert_eq!(defs.slots[0].id, "curio");
     assert_eq!(defs.slots[0].order, 20);
 }
+
+struct ConfigPhaseHost;
+impl mod_api::Host for ConfigPhaseHost {}
+impl mod_api::ServerHost for ConfigPhaseHost {}
+mod_api::impl_host_areas!(ConfigPhaseHost);
+mod_api::impl_server_host_areas!(ConfigPhaseHost, except(config, services));
+
+impl mod_api::prelude::ConfigServerHost for ConfigPhaseHost {
+    fn reload_resources(&self) -> &dyn mod_api::ServerReloadResources {
+        panic!("mod API reload_resources is unavailable during Config");
+    }
+}
+
+impl mod_api::prelude::ServicesServerHost for ConfigPhaseHost {
+    fn players(&self) -> &dyn mod_api::Players {
+        self
+    }
+}
+
+impl mod_api::Players for ConfigPhaseHost {
+    fn server_players(&self) -> Vec<mod_api::PlayerRef> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn config_loading_and_empty_broadcast_do_not_touch_reload_resources() {
+    let curios = crate::Curios::default();
+    let mut host = ConfigPhaseHost;
+
+    // 1. config_loading during Config phase must load server config without calling reload_resources.
+    let server_cfg: mod_api::ConfigFile = mod_api::__private::built::ConfigFile {
+        mod_id: "curios".into(),
+        kind: mod_api::ConfigKind::Server,
+        file: "curios-server.toml".into(),
+        text: "keepCurios = \"ON\"\n[menu]\nminimumColumns = 3\nmaxSlotsPerPage = 24\n".into(),
+    }
+    .into();
+    let mut load_event = mod_api::ConfigLoadingEvent {
+        config: &server_cfg,
+    };
+    curios.config_loading(mod_api::HostSide::Server(&mut host), &mut load_event);
+    let loaded = config::server();
+    assert_eq!(loaded.keep_curios, KeepCurios::On);
+    assert_eq!(loaded.minimum_columns, 3);
+    assert_eq!(loaded.max_slots_per_page, 24);
+
+    // 2. broadcast_all with zero connected players returns early before build_sync_data / reload_resources.
+    crate::sync::broadcast_all(&mut host);
+
+    // 3. config_unloading resets server config without calling reload_resources.
+    let mut unload_event = mod_api::ConfigUnloadingEvent {
+        config: &server_cfg,
+    };
+    curios.config_unloading(&mut host, &mut unload_event);
+    assert_eq!(config::server(), config::ServerConfig::default());
+}
+
+struct ReloadingPhaseHost;
+impl mod_api::Host for ReloadingPhaseHost {}
+impl mod_api::ServerHost for ReloadingPhaseHost {}
+mod_api::impl_host_areas!(ReloadingPhaseHost);
+mod_api::impl_server_host_areas!(ReloadingPhaseHost, except(config, services));
+
+impl mod_api::prelude::ConfigServerHost for ReloadingPhaseHost {
+    fn reload_resources(&self) -> &dyn mod_api::ServerReloadResources {
+        panic!("mod API reload_resources is unavailable during Reloading");
+    }
+}
+
+impl mod_api::prelude::ServicesServerHost for ReloadingPhaseHost {
+    fn players(&self) -> &dyn mod_api::Players {
+        panic!("mod API players is unavailable during Reloading");
+    }
+}
+
+#[test]
+fn tags_updated_during_reloading_does_not_touch_world_only_apis() {
+    let curios = crate::Curios::default();
+
+    let mut config_host = ConfigPhaseHost;
+    let mut startup_event = mod_api::TagsUpdatedEvent {
+        cause: mod_api::TagsUpdateCause::ServerDataLoad { reload: false },
+    };
+    curios.tags_updated(mod_api::HostSide::Server(&mut config_host), &mut startup_event);
+
+    let mut reloading_host = ReloadingPhaseHost;
+    let mut initial_load = mod_api::TagsUpdatedEvent {
+        cause: mod_api::TagsUpdateCause::ServerDataLoad { reload: false },
+    };
+    curios.tags_updated(mod_api::HostSide::Server(&mut reloading_host), &mut initial_load);
+
+    let mut live_reload = mod_api::TagsUpdatedEvent {
+        cause: mod_api::TagsUpdateCause::ServerDataLoad { reload: true },
+    };
+    curios.tags_updated(mod_api::HostSide::Server(&mut reloading_host), &mut live_reload);
+}

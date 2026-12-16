@@ -3,7 +3,7 @@
 use crate::{access, equipment::{self, Context}, lifetime::{Lifecycle, Rules, report},
     resources::{decode_entities, decode_slot}, slots::{*, validation::*}};
 use mod_api::*;
-use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, OnceLock, RwLock}};
+use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, OnceLock, RwLock, atomic::{AtomicBool, Ordering}}};
 
 /// The owning registration layer supplies original configuration and integrations.
 /// No implicit "allow" when an item capability, predicate or event is needed.
@@ -150,9 +150,12 @@ impl ServerReloadListener for Entities {
     }
 }
 
+static PENDING_TAG_REFRESH: AtomicBool = AtomicBool::new(false);
+
 fn key()->ListenerKey<Slots>{ListenerKey::new(id("curios:slots"))}
 fn read(h:&dyn ServerHost,refresh:bool)->Result<Arc<Generation>,String>{
     let slots=h.reload_resources().listener(&key()).ok_or("Curios reload unavailable")?;
+    let refresh=refresh || PENDING_TAG_REFRESH.swap(false,Ordering::AcqRel);
     slots.0.resolve(h,refresh)
 }
 pub fn current(h:&dyn ServerHost)->Result<Arc<Generation>,String>{read(h,false)}
@@ -210,8 +213,8 @@ impl Hooks for Server {
             Arc::new(Entities(batch))).expect("curios:entities");
     }
     fn tags_updated(&self,side:HostSide<'_>,e:&mut TagsUpdatedEvent){
-        if let HostSide::Server(h)=side && matches!(e.cause,TagsUpdateCause::ServerDataLoad{..}) {
-            if let Err(why)=read(h,true){eprintln!("curios {why}")}
+        if matches!(side,HostSide::Server(_)) && matches!(e.cause,TagsUpdateCause::ServerDataLoad{..}) {
+            PENDING_TAG_REFRESH.store(true,Ordering::Release);
         }
     }
     fn player_logged_in(&self,h:&mut dyn ServerHost,e:&mut PlayerLoggedInEvent<'_>){

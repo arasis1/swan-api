@@ -13,11 +13,11 @@ Everything targets **unmodified official Horizon releases** (`game = "26.3"`, `a
 
 ## Scale & Verification
 
-> - **50,272 Rust LOC** across **8 clean-room Horizon native crates**
-> - **390 passing Rust unit tests** across all 8 crates (**681 total test executions** including `kubejs --features kubejs/jei`, `0` failed)
-> - **0 errors, 0 warnings** from `python tools/lint_mod.py --all` (enforced in GitHub Actions CI)
+> - **54,877 Rust LOC** across **10 clean-room Horizon native crates**
+> - **416 passing Rust unit tests** across all 10 crates (**708 total test executions** including `kubejs --features kubejs/jei`, `0` failed)
+> - **0 errors, 0 warnings** from `python tools/lint_mod.py --all` and **0 phase violations** from `python tools/audit_phase_hooks.py` (both enforced in GitHub Actions CI)
 > - **0 JVM / JavaScript runtime dependencies** and **0 binary or proprietary assets**
-> - **Production-validated** against a **400+ JAR Minecraft 1.21.1 modpack** without bundling any proprietary pack assets
+> - **Production-validated** against a **400+ JAR Minecraft 1.21.1 modpack** (including live official Horizon `11cd4438` standalone server boots) without bundling any proprietary pack assets
 
 ---
 
@@ -34,15 +34,17 @@ Porting large modded Minecraft ecosystems to Horizon exposes two systemic proble
 
 | Path | Mod / Crate | Version | Rust LOC | Unit Tests | License | Role |
 |---|---|---|---:|---:|---|---|
-| [`mods/swan-api`](mods/swan-api) | `swan-api` (`swan_api`) | `0.1.15` | 5,979 | 20 | `MIT OR Apache-2.0` *(data/c: `LGPL-2.1-only`)* | Shared placement, assisted placement, potions, respawn, growth, health, Forge Energy (`FE` + `fe_bridge`), `toml_config`, world-load conditions (`load_world_rest`), recipe source transforms (`recipe_sources`), crafting candidates, command parsers, stack queries, and join sync |
-| [`mods/kubejs`](mods/kubejs) | `kubejs` | `0.1.46` | 28,586 | 291 | `LGPL-3.0-only` | Native Rust KubeJS parser/compiler for recipes, generic `recipe_providers` & `IngredientProvider`, tags, startup blocks/items/fluids, item modifications & language overlay, server/client bindings, event priority, stages, persistent data, chest menus, and server events (zero JS/JVM runtime) |
-| [`mods/curios`](mods/curios) | `curios` | `0.1.1` | 5,739 | 19 | `LGPL-3.0-or-later` | Flexible accessory/equipment slot API, data-driven slot definitions, entity capability access (`curios::access`), attribute modifiers, drop rules, persistence, and network sync |
-| [`mods/jei`](mods/jei) | `jei` | `0.1.0` | 5,040 | 14 | `MIT` | Clean-room client ingredient-list overlay, bookmarks, R/U recipe/usage viewer, search, and plugin API (optional `kubejs` viewer integration via `--features jei`) |
+| [`mods/swan-api`](mods/swan-api) | `swan-api` (`swan_api`) | `0.1.15` | 6,243 | 26 | `MIT OR Apache-2.0` *(data/c: `LGPL-2.1-only`)* | Shared placement, assisted placement, potions, respawn, growth, health, Forge Energy (`FE` + `fe_bridge`), `toml_config`, legacy ID alias registry (`aliases`), world-load conditions (`load_world_rest`), recipe source transforms (`recipe_sources`), crafting candidates, command parsers, stack queries, and join sync |
+| [`mods/kubejs`](mods/kubejs) | `kubejs` | `0.1.46` | 28,877 | 292 | `LGPL-3.0-only` | Native Rust KubeJS parser/compiler for recipes (including generic `UnknownKubeRecipe` passthrough), generic `recipe_providers` & `IngredientProvider`, tags, startup blocks/items/fluids, item modifications & language overlay, server/client bindings, event priority, stages, persistent data, chest menus, and server events (zero JS/JVM runtime) |
+| [`mods/curios`](mods/curios) | `curios` | `0.1.1` | 5,845 | 21 | `LGPL-3.0-or-later` | Flexible accessory/equipment slot API, data-driven slot definitions, entity capability access (`curios::access`), attribute modifiers, drop rules, persistence, phase-safe config/reload handling, and network sync |
+| [`mods/jei`](mods/jei) | `jei` | `0.1.1` | 5,555 | 17 | `MIT` | Clean-room client/server item & recipe viewer: ingredient overlay, bookmarks, R/U recipe/usage viewer, recipe transfer (`+` grid fill), mod-screen integration, tooltips, search, and plugin API (optional `kubejs` viewer integration via `--features jei`) |
+| [`mods/morejs`](mods/morejs) | `morejs` | `0.16.0` | 2,592 | 7 | `LGPL-3.0-only` | Extended KubeJS hooks for villager trades, wandering traders, enchantment tables, brewing recipes, and structure loot/events built on `kubejs` |
 | [`mods/kubejs_curios`](mods/kubejs_curios) | `kubejs-curios` | `1.0.4` | 1,952 | 13 | `MIT` | Bridge connecting `kubejs` scripts to `curios` (`attachCuriosCapability`, equipped curio inspection, and server `canEquip`/`canUnequip`/`drops`/`dropRules` callbacks) |
 | [`mods/renderjs`](mods/renderjs) | `renderjs` | `2101.2.4` | 1,751 | 25 | `MIT` | Client HUD, screen, living-entity, and item-decoration rendering callbacks for `kubejs` scripts with pose stack transforms and Z-axis HUD rotations |
-| [`mods/bookshelf`](mods/bookshelf) | `bookshelf` | `21.1.81` | 355 | 3 | `LGPL-2.1-only` | Shared creative-tab item tags, `bookshelf:fake_player` damage type, localization bundles, and common library helpers built on `swan_api` |
 | [`mods/caelus`](mods/caelus) | `caelus` | `7.0.1` | 870 | 5 | `LGPL-3.0-or-later` | Entity attribute API (`caelus:fall_flying`) and `c:elytra` item tag for modular elytra / fall-flying compatibility across accessories and armor |
-| [`tools/`](tools) | Modpack audit & porting utilities | — | Python + Rust | `py_compile` + `lint_mod` | `MIT OR Apache-2.0` | Unified test runner (`run_tests.py`), Horizon mod static cross-linter (`lint_mod.py`), NeoForge JAR scaffolder (`scaffold_mod_from_jar.py`), pure-Python `.class`/bytecode outliner (`java_outline.py`), modpack auditor (`audit.py`), KubeJS scanner (`kubejs_calls.py`), FTB Quests graph analyzer (`quest_paths.py`), block asset helper (`block_assets.py`), and Windows GUI build wrappers |
+| [`mods/attributefix`](mods/attributefix) | `attributefix` | `21.1.3` | 837 | 7 | `LGPL-2.1-only` | Configurable attribute range extension registry (`min`/`max` caps) with per-attribute JSON config loading and phase-safe reload lifecycle |
+| [`mods/bookshelf`](mods/bookshelf) | `bookshelf` | `21.1.81` | 355 | 3 | `LGPL-2.1-only` | Shared creative-tab item tags, `bookshelf:fake_player` damage type, localization bundles, and common library helpers built on `swan_api` |
+| [`tools/`](tools) | Modpack audit & porting utilities | — | Python + Rust | `py_compile` + `lint_mod` + `audit_phase_hooks` | `MIT OR Apache-2.0` | Unified test runner (`run_tests.py`), Horizon mod static cross-linter (`lint_mod.py`), `ModPhase` static safety auditor (`audit_phase_hooks.py`), NeoForge JAR scaffolder (`scaffold_mod_from_jar.py`), pure-Python `.class`/bytecode outliner (`java_outline.py`), modpack auditor (`audit.py`), KubeJS scanner (`kubejs_calls.py`), FTB Quests graph analyzer (`quest_paths.py`), block asset helper (`block_assets.py`), and Windows GUI build wrappers |
 
 ---
 
@@ -181,11 +183,12 @@ Unit tests compile directly against the official `horizon-rust/horizon` checkout
 git clone --filter=blob:none --no-checkout https://github.com/horizon-rust/horizon.git .horizon-sdk
 git -C .horizon-sdk checkout 11cd4438f756aa5ed1fb90802dfde0cf7a9e38be
 
-# 2. Run all unit tests across all 8 crates + kubejs (--features kubejs/jei)
+# 2. Run all unit tests across all 10 crates + kubejs (--features kubejs/jei)
 python tools/run_tests.py --horizon-sdk .horizon-sdk
 
-# 3. Run static cross-linter & Python syntax check
+# 3. Run static cross-linter, ModPhase safety auditor & Python syntax check
 python tools/lint_mod.py --all
+python tools/audit_phase_hooks.py --horizon-sdk .horizon-sdk
 python -m py_compile tools/*.py
 ```
 
@@ -193,7 +196,7 @@ python -m py_compile tools/*.py
 
 ## Roadmap & Changelog
 
-See [`CHANGELOG.md`](CHANGELOG.md) for release history (`v0.1.0` through `v0.1.17`).
+See [`CHANGELOG.md`](CHANGELOG.md) for release history (`v0.1.0` through `v0.1.18`).
 
 - **Swan API (`0.2.x`)**:
   - ~~Initial world-load recipe condition registry & `load_world_rest`~~ *(shipped in `0.1.12`–`0.1.15`)*
@@ -225,7 +228,9 @@ This repository contains **zero third-party game textures, sounds, models, or pr
 | [`mods/kubejs_curios`](mods/kubejs_curios) | `kubejs-curios` | KubeJSCurios (`1.0.4`) | `zhaiji` | [zhaijineet/KubeJS-Curios](https://github.com/zhaijineet/KubeJS-Curios) | [`MIT`](mods/kubejs_curios/LICENSE) |
 | [`mods/renderjs`](mods/renderjs) | `renderjs` | RenderJS (`2101.2.4`) | `chen_1335` | [ch1335/RenderJS](https://github.com/ch1335/RenderJS) | [`MIT`](mods/renderjs/LICENSE) |
 | [`mods/bookshelf`](mods/bookshelf) | `bookshelf` | Bookshelf (`21.1.81`) | `Darkhax` | [Darkhax-Minecraft/Bookshelf](https://github.com/Darkhax-Minecraft/Bookshelf) | [`LGPL-2.1-only`](mods/bookshelf/LICENSE) |
+| [`mods/attributefix`](mods/attributefix) | `attributefix` | AttributeFix (`21.1.3`) | `Darkhax` | [Darkhax-Minecraft/AttributeFix](https://github.com/Darkhax-Minecraft/AttributeFix) | [`LGPL-2.1-only`](mods/attributefix/LICENSE) |
 | [`mods/caelus`](mods/caelus) | `caelus` | Caelus API (`7.0.1`) | `Illusive Soulworks` | [illusivesoulworks/caelus](https://github.com/illusivesoulworks/caelus) | [`LGPL-3.0-or-later`](mods/caelus/LICENSE) |
+| [`mods/morejs`](mods/morejs) | `morejs` | MoreJS (`0.16.0`) | `AlmostReliable` | [AlmostReliable/morejs](https://github.com/AlmostReliable/morejs) | [`LGPL-3.0-only`](mods/morejs/LICENSE) |
 | [`mods/swan-api/data/c`](mods/swan-api/data/c) | `c:*` common tags | NeoForge (`21.1.268`) | NeoForged Contributors | [neoforged/NeoForge](https://github.com/neoforged/NeoForge) | [`LGPL-2.1-only`](mods/swan-api/data/c/LICENSE-LGPL-2.1) |
 
 See [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) for complete attributions and license texts.

@@ -228,7 +228,11 @@ pub fn parse_generic_recipe(
     let mut inputs = Vec::new();
     for key in ["ingredients", "inputs", "ingredient", "input", "fluid_inputs", "fluidIngredients"] {
         if let Some(val) = obj.get(key) {
-            extract_slots(val, tag_lookup, &mut inputs);
+            if matches!(key, "ingredient" | "input") {
+                inputs.extend(extract_one_slot(val, tag_lookup));
+            } else {
+                extract_slots(val, tag_lookup, &mut inputs);
+            }
         }
     }
     let mut outputs = Vec::new();
@@ -311,7 +315,7 @@ fn extract_one_slot(val: &Value, tag_lookup: &impl Fn(&str) -> Vec<String>) -> O
                 });
             let count = map.get("count")
                 .and_then(Value::as_u64)
-                .map(|n| n.clamp(1, 999) as u32)
+                .map(|n| n.clamp(1, i32::MAX as u64) as u32)
                 .unwrap_or(1);
             let components = map.get("components").cloned().unwrap_or(Value::Null);
             if let Some(fluid_id) = map.get("fluid")
@@ -346,6 +350,17 @@ fn extract_one_slot(val: &Value, tag_lookup: &impl Fn(&str) -> Vec<String>) -> O
             }
             if let Some(inner) = map.get("ingredient").or_else(|| map.get("item")) {
                 let mut slot = extract_one_slot(inner, tag_lookup)?;
+                for alt in &mut slot.alternatives {
+                    match alt {
+                        RecipeIngredient::Item { count: n, .. } if map.contains_key("count") => *n = count,
+                        RecipeIngredient::Fluid { amount, .. } => {
+                            if let Some(n) = map.get("amount").and_then(Value::as_u64) {
+                                *amount = n.clamp(1, i32::MAX as u64) as u32;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 slot.chance = slot.chance.or(chance);
                 return Some(slot);
             }
@@ -402,6 +417,13 @@ pub struct ViewerCardDraw {
     pub flame: Option<[f32; 4]>,
     pub caption: String,
     pub badge: String,
+}
+
+impl ViewerCardDraw {
+    pub fn transfer_rect(&self) -> [f32; 4] {
+        let [x, y, w, h] = self.rect;
+        [x + w - 16., y + (h - 13.) * 0.5, 13., 13.]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -1,0 +1,14 @@
+[package]
+# Upstream: morejs-neoforge-1.21.1-0.16.0.jar (1.21.1-0.16.0), license: LGPL-3.0-only
+name = "morejs"
+version = "1.21.1"
+edition = "2024"
+license = "LGPL-3.0-only"
+description = "More KubeJS stuff."
+publish = false
+
+[lib]
+
+[dependencies]
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+kubejs = { path = "../kubejs", version = "^0.1.46" }

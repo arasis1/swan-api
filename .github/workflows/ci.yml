@@ -25,8 +25,11 @@ jobs:
           git clone --filter=blob:none --no-checkout https://github.com/horizon-rust/horizon.git .horizon-sdk
           git -C .horizon-sdk checkout "${HORIZON_SHA}"
 
-      - name: Run Rust unit tests (all 7 crates + kubejs/jei feature)
+      - name: Run Rust unit tests (all 10 crates + kubejs/jei feature)
         run: python3 tools/run_tests.py --horizon-sdk .horizon-sdk --target-dir /tmp/swan-target
+
+      - name: Run ModPhase safety audit against Horizon SDK
+        run: python3 tools/audit_phase_hooks.py --horizon-sdk .horizon-sdk
 
   tools-check:
     name: Audit Tools & Static Mod Linter
@@ -45,3 +48,6 @@ jobs:
 
       - name: Run static Horizon mod linter across all crates
         run: python tools/lint_mod.py --all
+
+      - name: Run ModPhase static safety audit
+        run: python tools/audit_phase_hooks.py

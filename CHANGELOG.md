@@ -4,6 +4,20 @@ All notable changes to the **Swan API & Horizon Modpack Runtime Suite** are docu
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.18] - 2026-12-16
+
+### Added
+- **`mods/morejs` (`0.16.0`, `LGPL-3.0-only`)**: Clean-room Rust KubeJS extension crate for villager trades, wandering traders, enchanting, brewing, and structure events (`2,592` Rust LOC, `7` unit tests).
+- **`mods/attributefix` (`21.1.3`, `LGPL-2.1-only`)**: Clean-room Rust attribute range extension registry with per-attribute JSON config loading and phase-safe reload handling (`837` Rust LOC, `7` unit tests).
+- **`mods/swan-api` `aliases` module**: Shared legacy block/item ID alias registry (`register_block_alias`, `register_item_alias`, `register_block_and_item_alias`, snapshot/resolution helpers).
+- **`mods/jei` `0.1.1`**: Added recipe transfer (`+` grid fill, `src/transfer.rs`), mod-screen overlay support (`src/mod_screen.rs`, `mod-screen-recipes` mixin), and `side = "both"` support.
+- **`tools/audit_phase_hooks.py`**: Static `ModPhase::Reloading` / `ModPhase::Config` safety auditor detecting `WorldOnly` host calls, wired into GitHub Actions CI (`tools-check` and `rust-tests`).
+
+### Fixed
+- **`mods/curios` & `mods/attributefix`**: Fixed live `ModPhase::Config` / `ModPhase::Reloading` safety so `config_loading` and `tags_updated` never invoke `WorldOnly` host APIs.
+- **`mods/kubejs`**: Added generic `UnknownKubeRecipe` passthrough so unmodeled custom modpack recipe types survive parsing and reload intact.
+- **`tools/run_tests.py`**: Seed Horizon SDK's pinned `Cargo.lock` into the staged workspace so crates.io yanks (e.g. `serde = "=1.0.229"`) do not break CI or local tests.
+
 ## [0.1.17] - 2026-12-16
 
 ### Added

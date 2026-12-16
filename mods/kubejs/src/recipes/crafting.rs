@@ -236,27 +236,28 @@ mod tests {
 
     #[test]
     fn shaped_alternatives_share_one_pattern_key() {
-        let mut cursor = Cursor::new(r##""example:stone_hammer", ["RSR"," S "," S "], {
-            R: "#c:cobblestones", S: ["example:stone_rod", "minecraft:stick", ],
+        let mut cursor = Cursor::new(r##""ftbstuff:stone_hammer", ["RSR"," S "," S "], {
+            R: "#c:cobblestones", S: ["ftbstuff:stone_rod", "minecraft:stick", ],
         })"##);
         let (_, json) = cursor.crafting(true, &Default::default()).unwrap();
         let recipe: Value = serde_json::from_str(&json).unwrap();
         assert_eq!(recipe["key"], serde_json::json!({
-            "R":"#c:cobblestones", "S":["example:stone_rod","minecraft:stick"]
+            "R":"#c:cobblestones", "S":["ftbstuff:stone_rod","minecraft:stick"]
         }));
         assert_eq!(cursor.remaining(), ")");
     }
 
     #[test]
-    fn shaped_door_preserves_padding_and_keys() {
-        let source = r##"Item.of("example:tech_door", 1), ["SS ", "CC ", "SS "], {
+    fn oritech_door_preserves_padding_and_keys() {
+        // oritech.js:105
+        let source = r##"Item.of("oritech:tech_door", 1), ["SS ", "CC ", "SS "], {
             C: "#c:ingots/copper", S: "#c:ingots/steel",
-        }).id("example:crafting/techdoor")"##;
+        }).id("ftb:oritech/crafting/techdoor")"##;
         let mut cursor = Cursor::new(source);
         let (serializer, json) = cursor.crafting(true, &Default::default()).unwrap();
         assert_eq!(serializer, "minecraft:crafting_shaped");
         assert_eq!(json, concat!(
-            r#"{"type":"minecraft:crafting_shaped","result":{"id":"example:tech_door"},"#,
+            r#"{"type":"minecraft:crafting_shaped","result":{"id":"oritech:tech_door"},"#,
             r#""pattern":["SS ","CC ","SS "],"#,
             r##""key":{"C":"#c:ingots/copper","S":"#c:ingots/steel"}}"##,
         ));

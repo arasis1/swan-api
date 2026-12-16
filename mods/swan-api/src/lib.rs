@@ -1,4 +1,5 @@
 //! Mod-owned services for the official, unmodified 11cd game.
+pub mod aliases;
 pub mod assisted;
 pub mod command;
 pub mod crafting;

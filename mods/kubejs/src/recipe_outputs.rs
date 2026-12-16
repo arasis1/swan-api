@@ -540,7 +540,8 @@ impl OutputPlan {
         match replacement::matches_input_with(kind, recipe, input, tags, &custom)? {
             Some(hit) => Ok(hit),
             None if !self.match_json => Ok(false),
-            None => Err(format!("missing schema or getIngredients for {kind}")),
+            None => Ok(JSON_INPUT_FIELDS.iter().filter_map(|key| recipe.get(*key))
+                .any(|val| json_input_matches(val, input, tags, &custom))),
         }
     }
 
@@ -564,15 +565,118 @@ impl OutputPlan {
             "minecraft:crafting_special_shulkerboxcoloring" | "minecraft:crafting_special_suspiciousstew" |
             "minecraft:crafting_special_tippedarrow" | "minecraft:crafting_dye" |
             "minecraft:crafting_imbue" | "minecraft:crafting_transmute" | "minecraft:brewing" => return Ok(false),
-            // UnknownKubeRecipe only asks for getResultItem when enabled.
+            // UnknownKubeRecipe only inspects JSON outputs when match_json is enabled.
             _ if !self.match_json => return Ok(false),
-            _ => return Err(format!("missing schema or getResultItem for {kind}")),
+            _ => return Ok(JSON_OUTPUT_FIELDS.iter().filter_map(|key| recipe.get(*key))
+                .any(|val| json_output_matches(val, items))),
         }
         let stack = &recipe["result"];
         let item = stack["id"].as_str().or_else(|| stack.as_str()).ok_or("invalid item result")?;
         if item == "minecraft:air" || stack["count"].as_i64() == Some(0) { return Ok(false); }
         Ok(if item.contains(':') { items.contains(item) }
            else { items.contains(&format!("minecraft:{item}")) })
+    }
+}
+
+const JSON_OUTPUT_FIELDS: &[&str] = &["result", "output", "results", "outputs"];
+
+const JSON_INPUT_FIELDS: &[&str] = &[
+    "ingredient", "ingredients", "input", "inputs", "item_input",
+    "mainhand_input", "offhand_input", "reagent", "pedestalItems",
+    "tool", "activation_item", "base", "addition", "template", "key",
+];
+
+fn item_id_matches(raw: &str, items: &HashSet<String>) -> bool {
+    if raw.is_empty() { return false; }
+    if raw.contains(':') {
+        raw != "minecraft:air" && items.contains(raw)
+    } else {
+        raw != "air" && items.contains(&format!("minecraft:{raw}"))
+    }
+}
+
+fn json_output_matches(val: &Value, items: &HashSet<String>) -> bool {
+    match val {
+        Value::String(s) => item_id_matches(s, items),
+        Value::Array(arr) => arr.iter().any(|elem| json_output_matches(elem, items)),
+        Value::Object(obj) => {
+            if obj.get("count").and_then(Value::as_i64) == Some(0) {
+                return false;
+            }
+            if obj.contains_key("fluid") && !obj.contains_key("item") && !obj.contains_key("count") {
+                return false;
+            }
+            if (obj.get("amount").is_none() || obj.contains_key("count"))
+                && obj.get("id").and_then(Value::as_str).is_some_and(|s| item_id_matches(s, items))
+            {
+                return true;
+            }
+            ["item", "stack", "result", "output"].iter()
+                .filter_map(|key| obj.get(*key))
+                .any(|nested| json_output_matches(nested, items))
+        }
+        _ => false,
+    }
+}
+
+fn json_input_matches(
+    val: &Value,
+    input: &str,
+    tags: &std::collections::HashMap<String, HashSet<String>>,
+    custom: crate::recipes::replacement::CustomIngredientLookup<'_>,
+) -> bool {
+    use crate::recipes::replacement::matches_slot_with;
+    match val {
+        Value::String(_) => matches_slot_with(val, input, tags, custom).unwrap_or(false),
+        Value::Array(arr) => arr.iter().any(|elem| json_input_matches(elem, input, tags, custom)),
+        Value::Object(obj) => {
+            if matches_slot_with(val, input, tags, custom).unwrap_or(false) {
+                return true;
+            }
+            if obj.get("count").and_then(Value::as_i64) == Some(0) {
+                return false;
+            }
+            if obj.contains_key("fluid")
+                && !obj.contains_key("item")
+                && !obj.contains_key("ingredient")
+                && !obj.contains_key("count")
+            {
+                return false;
+            }
+            if obj.get("item").is_some_and(|item| json_input_matches(item, input, tags, custom)) {
+                return true;
+            }
+            if obj.get("tag").and_then(Value::as_str)
+                .is_some_and(|tag| matches_slot_with(&Value::String(format!("#{tag}")), input, tags, custom).unwrap_or(false))
+            {
+                return true;
+            }
+            if (obj.get("amount").is_none() || obj.contains_key("count"))
+                && !obj.contains_key("fluid")
+                && obj.get("id").is_some_and(|id| id.is_string() && matches_slot_with(id, input, tags, custom).unwrap_or(false))
+            {
+                return true;
+            }
+            if ["ingredient", "ingredients", "basePredicate", "input", "stack", "value"].iter()
+                .filter_map(|key| obj.get(*key))
+                .any(|nested| json_input_matches(nested, input, tags, custom))
+            {
+                return true;
+            }
+            if !obj.contains_key("type")
+                && !obj.contains_key("fluid")
+                && !obj.contains_key("fluidTag")
+                && !obj.contains_key("item")
+                && !obj.contains_key("tag")
+                && !obj.contains_key("id")
+                && !obj.contains_key("ingredient")
+                && !obj.contains_key("basePredicate")
+            {
+                return obj.values().any(|nested| json_input_matches(nested, input, tags, custom));
+            }
+            false
+        }
+        _ => false,
     }
 }
 
@@ -903,4 +1007,63 @@ fn replace_input_expands_ids_and_resolves_against_each_reload() {
     assert_eq!(from_slice::<Value>(&files[0].1).unwrap()["key"]["X"], "#t:end");
     assert_eq!(files[1].0, "recipe/t:two");
     assert_eq!(from_slice::<Value>(&files[1].1).unwrap()["key"]["X"], "t:middle");
+}
+
+#[test]
+fn unknown_kube_recipe_json_input_and_output_matching() {
+    use crate::recipes::SchemaProvider;
+    use mod_api::serde_json::json;
+    let make_plan = |match_json: bool| {
+        let active = Active::default();
+        let mut table = active.table(None).unwrap();
+        table.match_json = match_json;
+        table.check_removal(&json!({"output":"a:b"})).unwrap();
+        table.output_plan(Arc::default(), vec![], vec![], vec![]).unwrap()
+    };
+    let on = make_plan(true);
+    let off = make_plan(false);
+    let out_items = HashSet::from(["a:b".to_owned()]);
+    let tags = std::collections::HashMap::from([("a:ores".to_owned(), HashSet::from(["a:in".to_owned()]))]);
+
+    // Output matching across standard NeoForge 1.21.1 JSON output fields.
+    for recipe in [
+        json!({"type":"t:unknown","result":{"id":"a:b"}}),
+        json!({"type":"t:unknown","output":{"id":"a:b","count":1}}),
+        json!({"type":"t:unknown","results":[{"id":"a:b"}]}),
+        json!({"type":"t:unknown","outputs":[{"stack":{"id":"a:b","count":2}}]}),
+    ] {
+        assert_eq!(on.matches("t:unknown", &recipe, &out_items, &unavailable_tag).unwrap(), true);
+        assert_eq!(off.matches("t:unknown", &recipe, &out_items, &unavailable_tag).unwrap(), false);
+    }
+
+    // Non-item, zero-count, air, and fluid-only outputs safely return Ok(false).
+    for recipe in [
+        json!({"type":"t:breeding","input_entity":"minecraft:cow"}),
+        json!({"type":"t:unknown","result":{"id":"a:b","count":0}}),
+        json!({"type":"t:unknown","result":{"id":"minecraft:air"}}),
+        json!({"type":"t:unknown","result":{"id":"a:b","amount":100}}),
+        json!({"type":"t:unknown","output":{"fluid":"a:b","amount":100}}),
+    ] {
+        assert_eq!(on.matches(recipe["type"].as_str().unwrap(), &recipe, &out_items, &unavailable_tag).unwrap(), false);
+    }
+
+    // Input matching across arrays, named slot maps, and wrapped ingredient objects.
+    for recipe in [
+        json!({"type":"t:unknown","inputs":[{"fluid":"a:water","amount":100},{"item":"a:in"}]}),
+        json!({"type":"t:unknown","ingredients":{"top":{"item":"a:top"},"middle":{"item":"a:in"}}}),
+        json!({"type":"t:unknown","input":{"ingredient":{"item":"a:in"},"count":2}}),
+        json!({"type":"t:unknown","input":{"basePredicate":{"tag":"a:ores"},"count":2}}),
+    ] {
+        assert_eq!(on.matches_input(&recipe, "a:in", &tags).unwrap(), true);
+        assert_eq!(off.matches_input(&recipe, "a:in", &tags).unwrap(), false);
+    }
+
+    // Non-item and fluid-only inputs safely return Ok(false).
+    for recipe in [
+        json!({"type":"t:breeding","input_entity":"minecraft:cow"}),
+        json!({"type":"t:unknown","inputs":[{"fluid":"a:in","amount":100}]}),
+        json!({"type":"t:unknown","input":{"id":"a:in","amount":100}}),
+    ] {
+        assert_eq!(on.matches_input(&recipe, "a:in", &tags).unwrap(), false);
+    }
 }

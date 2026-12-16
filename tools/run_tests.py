@@ -45,6 +45,8 @@ def main() -> int:
         "renderjs",
         "bookshelf",
         "caelus",
+        "morejs",
+        "attributefix",
     )
     with tempfile.TemporaryDirectory(prefix="swan-api-test-") as tmp:
         stage = Path(tmp)
@@ -67,6 +69,9 @@ def main() -> int:
             f'[workspace]\nresolver = "3"\nmembers = [{members}]\n',
             encoding="utf-8",
         )
+        sdk_lock = args.horizon_sdk.resolve() / "Cargo.lock"
+        if sdk_lock.is_file():
+            shutil.copy2(sdk_lock, stage / "Cargo.lock")
 
         base_cmd = ["cargo", "test", "--manifest-path", str(stage / "Cargo.toml")]
         if args.target_dir:
@@ -82,6 +87,8 @@ def main() -> int:
                 "-p", "renderjs",
                 "-p", "bookshelf",
                 "-p", "caelus",
+                "-p", "morejs",
+                "-p", "attributefix",
             ],
             ["-p", "kubejs", "--features", "kubejs/jei"],
         ):

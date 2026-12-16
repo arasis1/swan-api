@@ -376,6 +376,11 @@ fn compile_startup(files: &[Script], loaded: &std::collections::HashSet<String>,
     (failure.map_or(Ok(globals), Err), changes)
 }
 
+#[cfg(test)]
+fn startup_globals(root: &Path, loaded: &std::collections::HashSet<String>) -> Result<Globals, String> {
+    compile_startup(&startup_scripts(root, loaded, false)?, loaded, |_| {}).0
+}
+
 fn startup_items(files: &[Script], mut report: impl FnMut(String)) -> Vec<crate::StartupItem> {
     let mut registry = crate::recipes::startup_items::Registry::startup();
     for file in files {
@@ -2049,8 +2054,10 @@ fn merge_filters_follow_live_roles_and_ids_in_script_order() {
     })"##);
     assert!(nested.needs_item_tags() && nested.resolve([]).is_err());
     let unknown = compile("ServerEvents.recipes(e=>{e.forEachRecipe({output:'a:b'},r=>{r.merge({time:1})})})");
-    let error = unknown.resolve([("t:x".into(),json!({"type":"t:unknown","result":{"id":"a:b"}}))]).unwrap_err();
-    assert!(error.contains("missing schema or getResultItem") && error.contains("t:x"));
+    let files = unknown.resolve([("t:x".into(),json!({"type":"t:unknown","result":{"id":"a:b"}}))]).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].0, "recipe/t:x");
+    assert_eq!(from_slice::<Value>(&files[0].1).unwrap()["time"], 1);
 }
 
 #[test]
@@ -2069,7 +2076,9 @@ fn merge_only_does_not_require_tags_or_guess_unknown_output_roles() {
     assert_eq!(files[0].0, "recipe/t:one");
     assert_eq!(from_slice::<Value>(&files[0].1).unwrap()["time"], 20);
     let plan = compile("e.remove({output:'t:product'})");
-    assert!(plan.resolve(rows()).unwrap_err().contains("missing schema or getResultItem"));
+    let files = plan.resolve(rows()).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].0, "recipe/t:one");
 }
 
 #[test]
@@ -2183,7 +2192,9 @@ fn output_filters_target_original_roles_and_protect_reused_ids() {
         {"id":"minecraft:vanilla","remove":true}, {"id":"a:removed","remove":true}
     ]}));
     let unknown = [("a:x".into(),json!({"type":"a:unknown","result":{"id":"a:out"}}))];
-    assert!(plan.resolve(unknown.clone()).unwrap_err().contains("a:unknown"));
+    let removed = plan.resolve(unknown.clone()).unwrap().pop().unwrap().1;
+    assert_eq!(mod_api::serde_json::from_slice::<Value>(&removed).unwrap(),
+        json!({"filters":[{"id":"a:x","remove":true}]}));
     assert!(compile(selector, false).unwrap().snapshot.output_plan.unwrap().resolve(unknown).unwrap().is_empty());
     for bad in ["{output:[]}", "{output:['a:out','#a:tag']}", "{output:'a:out',type:42}",
         "{output:'a:out',type:'a:test',id:'a:x'}", "{output:[],type:'a:test'}"] {

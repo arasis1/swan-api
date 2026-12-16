@@ -575,12 +575,15 @@ fn fluid_tooltip_lines(
 }
 
 pub(super) fn draw(game: &mut Game<'_>, batch: &mut HudBatch) {
-    let Some(layout) = game.built_container(batch) else {
+    // A custom screen has no container. Build the same catalog even when
+    // the player opens it before ever visiting the inventory.
+    let container = if game.mod_screen().is_some() {
+        None
+    } else if let Some(layout) = game.built_container(batch) {
+        Some((layout.image[0], layout.image[0] + layout.image[2], layout.exclusion()))
+    } else {
         return;
     };
-    let left = layout.image[0];
-    let right = layout.image[0] + layout.image[2];
-    let excluded = layout.exclusion();
     game.refresh_creative_tabs();
     let recipes = game.synced_recipes().unwrap_or_else(|| match &game.world_tables {
         Some(t) => &t.recipes,
@@ -606,7 +609,16 @@ pub(super) fn draw(game: &mut Game<'_>, batch: &mut HudBatch) {
     let caret_on = (elapsed_ms / 500) % 2 == 0;
     let (mx, my) = game.cursor;
     let mouse = [mx, my];
-    let overlay = jei::overlay_frame(left, right, batch.width, batch.height, &excluded, mouse, tick_sec);
+    let overlay = if let Some((left, right, excluded)) = container {
+        jei::overlay_frame(left, right, batch.width, batch.height, &excluded, mouse, tick_sec)
+    } else if let Some(owner) = game.mod_screen() {
+        let Some(frame) = jei::mod_screen_frame(owner, batch.width, batch.height, mouse, tick_sec) else {
+            return;
+        };
+        frame
+    } else {
+        return;
+    };
 
     if overlay.grid.is_none() && overlay.bookmarks.is_none() && overlay.viewer.is_none() {
         jei::ghost::cancel();

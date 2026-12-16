@@ -1621,9 +1621,9 @@ mod tests {
         let source = r#"ServerEvents.recipes((event) => {
             var colors = ['white', 'light_gray',]
             for (let color of colors) {
-                event.shaped(Item.of(`example:glassdyed_${color}/bubble`, 8),
+                event.shaped(Item.of(`chisel:glassdyed_${color}/bubble`, 8),
                     ['GGG','GGG','GGD'], {G:`minecraft:${color}_stained_glass`, D:`#c:dyes/${color}`})
-                    .id(`example:mod_a/${color}_bubble_glass`);
+                    .id(`ftb:chisel_modern/${color}_bubble_glass`);
                 event.custom({type:'a:b'}).id(`a:${color}`)
             }
             event.custom({type:'a:b'}).id('a:end')
@@ -1631,9 +1631,9 @@ mod tests {
         let recipes = compile(source).unwrap();
         let rows: Vec<_> = recipes.iter().map(|r| (r.id.as_str(), r.line)).collect();
         assert_eq!(rows, [
-            ("example:mod_a/white_bubble_glass", 4),
+            ("ftb:chisel_modern/white_bubble_glass", 4),
             ("a:white", 7),
-            ("example:mod_a/light_gray_bubble_glass", 4),
+            ("ftb:chisel_modern/light_gray_bubble_glass", 4),
             ("a:light_gray", 7),
             ("a:end", 9),
         ]);

@@ -14,7 +14,9 @@ This repository contains original, clean-room Rust implementations and tooling w
 | [`mods/kubejs_curios/`](mods/kubejs_curios) | `kubejs-curios` | KubeJSCurios (`1.0.4`) | `zhaiji` | [zhaijineet/KubeJS-Curios](https://github.com/zhaijineet/KubeJS-Curios) | `MIT` |
 | [`mods/renderjs/`](mods/renderjs) | `renderjs` | RenderJS (`2101.2.4`) | `chen_1335` | [ch1335/RenderJS](https://github.com/ch1335/RenderJS) | `MIT` |
 | [`mods/bookshelf/`](mods/bookshelf) | `bookshelf` | Bookshelf (`21.1.81`) | `Darkhax` | [Darkhax-Minecraft/Bookshelf](https://github.com/Darkhax-Minecraft/Bookshelf) | `LGPL-2.1-only` |
+| [`mods/attributefix/`](mods/attributefix) | `attributefix` | AttributeFix (`21.1.3`) | `Darkhax` | [Darkhax-Minecraft/AttributeFix](https://github.com/Darkhax-Minecraft/AttributeFix) | `LGPL-2.1-only` |
 | [`mods/caelus/`](mods/caelus) | `caelus` | Caelus API (`7.0.1`) | `Illusive Soulworks` | [illusivesoulworks/caelus](https://github.com/illusivesoulworks/caelus) | `LGPL-3.0-or-later` |
+| [`mods/morejs/`](mods/morejs) | `morejs` | MoreJS (`0.16.0`) | `AlmostReliable` | [AlmostReliable/morejs](https://github.com/AlmostReliable/morejs) | `LGPL-3.0-only` |
 | [`mods/swan-api/data/c/`](mods/swan-api/data/c) | `c:*` common tags | NeoForge (`21.1.268`) | NeoForged Contributors | [neoforged/NeoForge](https://github.com/neoforged/NeoForge) | `LGPL-2.1-only` |
 
 ---
@@ -76,6 +78,20 @@ This repository contains original, clean-room Rust implementations and tooling w
 - **License**: Distributed under GNU Lesser General Public License v3.0 or later (`LGPL-3.0-or-later`) in [`mods/caelus/LICENSE`](mods/caelus/LICENSE).
 - **Affiliation**: Unofficial independent project; not affiliated with Illusive Soulworks.
 
-### 9. Horizon SDK Reference (Build-Time Dependency Only)
+### 9. MoreJS Compatibility Implementation (`mods/morejs/`)
+
+- **Upstream Inspiration**: [AlmostReliable/morejs](https://github.com/AlmostReliable/morejs) (`0.16.0`) by `AlmostReliable` (`LGPL-3.0-only`).
+- **Implementation**: Independent Rust KubeJS extension crate (`mods/morejs`) for villager trades, wandering traders, enchantment tables, brewing recipes, and structure events with zero binary assets or copied Java bytecode.
+- **License**: Distributed under GNU Lesser General Public License v3.0 only (`LGPL-3.0-only`) in [`mods/morejs/LICENSE`](mods/morejs/LICENSE).
+- **Affiliation**: Unofficial independent project; not affiliated with AlmostReliable.
+
+### 10. AttributeFix Compatibility Implementation (`mods/attributefix/`)
+
+- **Upstream Inspiration**: [Darkhax-Minecraft/AttributeFix](https://github.com/Darkhax-Minecraft/AttributeFix) (`21.1.3`) by `Darkhax` (`LGPL-2.1-only`).
+- **Implementation**: Independent Rust configurable attribute range extension registry (`mods/attributefix`) with zero binary assets or copied Java bytecode.
+- **License**: Distributed under GNU Lesser General Public License v2.1 only (`LGPL-2.1-only`) in [`mods/attributefix/LICENSE`](mods/attributefix/LICENSE).
+- **Affiliation**: Unofficial independent project; not affiliated with `Darkhax`.
+
+### 11. Horizon SDK Reference (Build-Time Dependency Only)
 
 - This repository does not vendor Horizon engine source code. Builds and CI link against the official public [`horizon-rust/horizon`](https://github.com/horizon-rust/horizon) repository at the pinned commit specified in each `horizon-mod.toml`.

@@ -149,6 +149,10 @@ pub fn send_to_player(host: &mut dyn ServerHost, player: PlayerRef) {
 }
 
 pub fn broadcast_all(host: &mut dyn ServerHost) {
+    let players = host.players().server_players();
+    if players.is_empty() {
+        return;
+    }
     let Some(data) = build_sync_data(host) else {
         return;
     };
@@ -156,7 +160,7 @@ pub fn broadcast_all(host: &mut dyn ServerHost) {
         return;
     };
     let channel = PayloadId(SYNC_CHANNEL.into());
-    for player in host.players().server_players() {
+    for player in players {
         let _ = player.send_payload(host, &channel, PayloadBytes(bytes.clone()));
     }
 }
